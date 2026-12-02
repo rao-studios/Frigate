@@ -3,7 +3,8 @@ import Foundation
 extension FrigateEmbedder {
 
     /// What a text is for. Asymmetric embedders (voyage-4-nano) prompt a search query
-    /// differently from a passage being indexed; symmetric ones ignore it.
+    /// differently from a passage being indexed; symmetric ones (Mistral Multimodal
+    /// Embed) ignore it.
     public enum Role: String, Sendable, Codable {
         case query
         case document
@@ -102,10 +103,31 @@ extension FrigateEmbedder.Profile {
         maxTokens: 512,
         vectorSpace: "voyage-4@1024")
 
+    /// The Hugging Face repo Rao publishes Mistral Multimodal Embed from: an MLX
+    /// conversion of `mistralai/Mistral-Multimodal-Embed-1B` @ bfdaf7bd (Apache-2.0;
+    /// LICENSE and NOTICE carried in the repo). The text tower is 8-bit, the picture
+    /// tower bfloat16 as published; scripts/embedders/convert_mistral_embed.py builds it.
+    public static let mistralMultimodalEmbedRepo = "rao-studios/Mistral-Multimodal-Embed-1B-mlx-8bit"
+    /// The published commit. The vector space stays `mistral-multimodal-embed-1b@1024`
+    /// as long as the weights are the same model.
+    public static let mistralMultimodalEmbedRevision: String? = "a93b11fbd5a727a3d4c0578020a9e3c72dbc572d"
+
+    /// Mistral Multimodal Embed: text and pictures in one 1,024-dimension space
+    /// (`embed(pictures:)`). No prompts: a text is embedded as it is, so both roles
+    /// are the empty string and the snapshot is never asked for one.
+    public static let mistralMultimodalEmbed = FrigateEmbedder.Profile(
+        source: .hub(id: mistralMultimodalEmbedRepo, revision: mistralMultimodalEmbedRevision),
+        queryPrompt: "",
+        documentPrompt: "",
+        outputDimension: nil,
+        maxTokens: 512,
+        vectorSpace: "mistral-multimodal-embed-1b@1024")
+
     /// Profiles looked up by repo id. Anything else resolves to a bare profile that
     /// reads its prompts from the snapshot and keeps the model's own width.
     public static let known: [String: FrigateEmbedder.Profile] = [
-        voyage4NanoRepo: voyage4Nano
+        voyage4NanoRepo: voyage4Nano,
+        mistralMultimodalEmbedRepo: mistralMultimodalEmbed,
     ]
 
     /// `org/repo`, `org/repo@<revision>`, or a path (`/…`, `~/…`, `./…`).

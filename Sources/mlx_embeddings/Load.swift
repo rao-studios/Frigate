@@ -69,7 +69,17 @@ func loadSynchronous(modelDirectory: URL) throws -> EmbeddingModel {
 
     let model = try baseConfig.modelType.createModel(configuration: configurationURL)
 
-    // load the weights
+    // per-model cleanup, then the weights go in
+    let weights = model.sanitize(weights: try snapshotWeights(in: modelDirectory))
+    try install(weights, in: model, quantization: baseConfig.quantization)
+
+    return model
+}
+
+/// Every array in a snapshot folder's `.safetensors` files, by name. Nothing is read
+/// from disk until an array is evaluated, so a caller that keeps one tower's keys pays
+/// for that tower only.
+func snapshotWeights(in modelDirectory: URL) throws -> [String: MLXArray] {
     var weights = [String: MLXArray]()
     let enumerator = FileManager.default.enumerator(
         at: modelDirectory, includingPropertiesForKeys: nil)!
@@ -81,25 +91,26 @@ func loadSynchronous(modelDirectory: URL) throws -> EmbeddingModel {
             }
         }
     }
+    return weights
+}
 
-    // per-model cleanup
-    weights = model.sanitize(weights: weights)
-
-    // quantize if needed
-    if let quantization = baseConfig.quantization {
+/// Puts `weights` into `model`, every key accounted for. A layer is quantized when the
+/// weights carry its `.scales`, so one snapshot may hold quantized and full layers side
+/// by side (a quantized text tower beside a bfloat16 picture tower).
+func install(
+    _ weights: [String: MLXArray], in model: Module, quantization: BaseConfiguration.Quantization?
+) throws {
+    if let quantization {
         quantize(model: model, groupSize: quantization.groupSize, bits: quantization.bits) {
             path, module in
             weights["\(path).scales"] != nil
         }
     }
 
-    // apply the loaded weights
     let parameters = ModuleParameters.unflattened(weights)
     try model.update(parameters: parameters, verify: [.all])
 
     eval(model)
-
-    return model
 }
 
 /// Load and return the model and tokenizer wrapped in a ``ModelContainer`` (provides

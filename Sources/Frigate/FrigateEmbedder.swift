@@ -5,7 +5,8 @@ import MLX
 import Tokenizers
 import mlx_embeddings
 
-/// On-device text embedding via an MLX model downloaded from HuggingFace Hub.
+/// On-device embedding via an MLX model downloaded from HuggingFace Hub: text always,
+/// pictures too when the model has a picture tower (`embed(pictures:)`).
 ///
 /// GPU safety rule: never call MLX.Memory.*, Stream.*, or any CommandEncoder API
 /// from inside `container.perform`. The CUDA allocator is active during that closure
@@ -19,6 +20,9 @@ public actor FrigateEmbedder {
     private let statusBox: StatusBox
     private var loadedContainer: mlx_embeddings.ModelContainer?
     private var loadingTask: Task<(mlx_embeddings.ModelContainer, URL), Error>?
+    /// The folder the model was loaded from. Kept because a second tower (pictures) is
+    /// read from it later, on first use.
+    private(set) var snapshot: URL?
     /// `Tokenizer` is `Sendable`; cached here so tokenization runs on this actor
     /// *before* `container.perform` — CPU tokenization no longer serializes under
     /// the model lock, overlapping with another request's GPU evaluation.
@@ -49,10 +53,12 @@ public actor FrigateEmbedder {
     /// and the licence/notice text a redistributed model carries.
     static let snapshotPatterns = ["*.safetensors", "*.json", "*.txt"]
 
+    /// `profile`: which model. There is no default: Frigate knows more than one
+    /// (`Profile.known`), and which of them a host runs is the host's decision.
     /// `modelsHome`: a folder of the caller's own (Rao's apps pass ~/.rao/models/huggingface),
     /// where the snapshot is fetched and looked for — `HubDownloader(home:)`. Nil is
     /// Frigate's default home (`HubDownloader.defaultHome()`).
-    public init(profile: Profile = .voyage4Nano, modelsHome: URL? = nil) {
+    public init(profile: Profile, modelsHome: URL? = nil) {
         // Raise SDPA LRU cache from 256 → 2048 so varying sequence lengths
         // across sub-batches don't trigger "Cache thrashing" fatal error.
         setenv("MLX_CUDA_SDPA_CACHE_SIZE", "2048", 0)
@@ -135,7 +141,7 @@ public actor FrigateEmbedder {
 
     // MARK: - Internal
 
-    private func clearCacheIfDue() {
+    func clearCacheIfDue() {
         guard Self.cacheClearInterval > 0 else { return }
         requestsSinceCacheClear += 1
         if requestsSinceCacheClear >= Self.cacheClearInterval {
@@ -154,7 +160,7 @@ public actor FrigateEmbedder {
         return t
     }
 
-    private func loadedContainer() async throws -> mlx_embeddings.ModelContainer {
+    func loadedContainer() async throws -> mlx_embeddings.ModelContainer {
         if let c = loadedContainer { return c }
         if let t = loadingTask { return try await t.value.0 }
 
@@ -174,6 +180,7 @@ public actor FrigateEmbedder {
         do {
             let (c, directory) = try await task.value
             loadedContainer = c
+            snapshot = directory
             snapshotPrompts = Self.snapshotPrompts(in: directory)
             loadingTask = nil
             MLX.Memory.cacheLimit = Self.cacheLimitBytes
@@ -272,11 +279,15 @@ public actor FrigateEmbedder {
     public enum EmbedderFailure: Error, CustomStringConvertible {
         /// The model produced NaN or infinity — a float16 overflow, typically.
         case nonFinite(rows: Int)
+        /// Pictures were handed to a model that only embeds text.
+        case noPictureTower(model: String)
 
         public var description: String {
             switch self {
             case .nonFinite(let rows):
                 return "the embedding model produced non-finite values in a batch of \(rows)"
+            case .noPictureTower(let model):
+                return "\(model) embeds text only: it has no picture tower"
             }
         }
     }

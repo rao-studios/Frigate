@@ -2,9 +2,10 @@
 //  EmbedderProfileTests.swift
 //  FrigateTests
 //
-//  WHAT: How FrigateEmbedder names a model and calls it — model specs, the known
-//        voyage-4-nano profile, prompts per role, and the special-token frame that
-//        keeps a truncated text's trailing token (the Qwen3-Embedding fix).
+//  WHAT: How FrigateEmbedder names a model and calls it — model specs, the two known
+//        profiles (voyage-4-nano, Mistral Multimodal Embed), prompts per role, and the
+//        special-token frame that keeps a truncated text's trailing token (the
+//        Qwen3-Embedding fix).
 //  HOW:  Pure values; no MLX, no network.
 //
 
@@ -25,6 +26,27 @@ struct EmbedderProfileTests {
         #expect(profile.vectorSpace == "voyage-4@1024")
         #expect(profile.prompt(for: .query) == "Represent the query for retrieving supporting documents: ")
         #expect(profile.prompt(for: .document) == "Represent the document for retrieval: ")
+    }
+
+    /// The second known model takes no prompt for either role and keeps its own width.
+    @Test func theOtherKnownRepoResolvesToMistralMultimodalEmbed() {
+        let profile = Profile.resolve(Profile.mistralMultimodalEmbedRepo)
+        #expect(profile == .mistralMultimodalEmbed)
+        #expect(profile.outputDimension == nil)
+        #expect(profile.maxTokens == 512)
+        #expect(profile.vectorSpace == "mistral-multimodal-embed-1b@1024")
+        #expect(profile.prompt(for: .query) == "" && profile.prompt(for: .document) == "",
+                "empty, not nil: the snapshot is not asked for a prompt")
+        #expect(profile.revision == Profile.mistralMultimodalEmbedRevision)
+    }
+
+    /// Two models, two spaces: a host stamps an index with the name, so they never share one.
+    @Test func everyKnownProfileWritesItsOwnSpace() {
+        #expect(Profile.known.count == 2)
+        #expect(Set(Profile.known.values.map(\.vectorSpace)).count == Profile.known.count)
+        for (repo, profile) in Profile.known {
+            #expect(profile.model == repo)
+        }
     }
 
     @Test func anAtRevisionOverridesThePinAndKeepsTheRest() {

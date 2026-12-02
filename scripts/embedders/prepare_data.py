@@ -3,13 +3,18 @@
 WHAT: Fetch the retrieval sets the embedder checks run on into data/: SciFact and
       NFCorpus (English science), GermanQuAD (German) and Alloprof (French), plus
       10k Natural Questions texts for fitting experiments.
+      With `pictures`: the Flickr30k 1k test split (1,000 photographs, five captions
+      each), for a model with a picture tower.
 OUT:  data/<set>_corpus.jsonl, data/<set>_queries.jsonl ({"id", "text"}), data/<set>_qrels.json.
+      pictures: data/flickr1k/images/*.jpg, data/flickr1k_pictures.jsonl ({"id", "file"}),
+      data/flickr1k_captions.jsonl ({"id", "text", "picture"}).
 PIN:  Texts are cut to 1800 characters — about the 512-token budget FrigateEmbedder
       embeds — so every model sees the same words.
 
   python3 prepare_data.py
+  python3 prepare_data.py pictures
 """
-import json, pathlib, random
+import csv, json, pathlib, random, sys, zipfile
 from datasets import load_dataset
 
 D = pathlib.Path(__file__).parent / "data"
@@ -54,8 +59,31 @@ def text_of(row):
     return ((title + ". " + body) if title else body)[:MAXC]
 
 
+PICTURES = "nlphuji/flickr_1k_test_image_text_retrieval"
+
+
+def pictures():
+    """Only the .jpg members are written, each under its own base name."""
+    from huggingface_hub import hf_hub_download
+    images = D / "flickr1k" / "images"
+    images.mkdir(parents=True, exist_ok=True)
+    archive = zipfile.ZipFile(hf_hub_download(PICTURES, "images_flickr_1k_test.zip", repo_type="dataset"))
+    for member in archive.namelist():
+        name = pathlib.PurePosixPath(member).name
+        if member.startswith("images_flickr_1k_test/") and name.endswith(".jpg") and not name.startswith("."):
+            (images / name).write_bytes(archive.read(member))
+    rows = list(csv.DictReader(open(hf_hub_download(PICTURES, "test_1k_flickr.csv", repo_type="dataset"))))
+    dump(D / "flickr1k_pictures.jsonl", [{"id": r["filename"], "file": str(images / r["filename"])} for r in rows])
+    captions = [{"id": f'{r["filename"]}#{k}', "text": text, "picture": r["filename"]}
+                for r in rows for k, text in enumerate(json.loads(r["raw"]))]
+    dump(D / "flickr1k_captions.jsonl", captions)
+    print(f"flickr1k: {len(rows)} pictures, {len(captions)} captions")
+
+
 def main():
     D.mkdir(exist_ok=True)
+    if sys.argv[1:] == ["pictures"]:
+        return pictures()
     for name, repo in SETS.items():
         try:
             corpus, queries = first(load_dataset(repo, "corpus")), first(load_dataset(repo, "queries"))

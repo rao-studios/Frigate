@@ -149,6 +149,12 @@ private class ModelTypeRegistry: @unchecked Sendable {
             let model = Qwen3Model(configuration)
             return model
         },
+        "mistral_contrastive": {
+            url in
+            let configuration = try JSONDecoder().decode(
+                MistralContrastiveConfiguration.self, from: Data(contentsOf: url))
+            return MistralContrastiveModel(configuration)
+        },
     ]
 
     public func registerModelType(
