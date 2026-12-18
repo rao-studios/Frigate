@@ -376,6 +376,106 @@ private func gatedDeltaOps(
 /// GDP Householder update: expands q/g to the R-substep resolution and runs
 /// the gated delta recurrence, returning the output at the last substep of
 /// each token.
+// MARK: - GDP Householder Metal Kernel
+
+/// Fused GDP Householder recurrence. One kernel launch replaces the entire
+/// sequential `gatedDeltaOps` loop: each SIMD group owns one (batch, v-head)
+/// state slice, loops over tokens and householder substeps in-register, and
+/// writes the per-token output plus the updated state.
+///
+/// Ported from the reference mlx-lm implementation
+/// (`_make_gdp_householder_kernel` in the add-nemochonk branch).
+///
+/// Grid: (32, Dv, B * Hv) — x is the SIMD lane over Dk, y is the dv row,
+/// z is the (batch, head) pair. Threadgroup: (32, 4, 1).
+private let gdpHouseholderKernelSource = """
+    auto n = thread_position_in_grid.z;
+    auto b_idx = n / Hv;
+    auto hv_idx = n % Hv;
+    auto hk_idx = hv_idx / (Hv / Hk);
+    constexpr int n_per_t = Dk / 32;
+
+    auto q_ = q_tok + b_idx * Ntok * Hk * Dk + hk_idx * Dk;
+    auto k_ = k + b_idx * Ntok * R * Hk * Dk + hk_idx * Dk;
+    auto v_ = v + b_idx * Ntok * R * Hv * Dv + hv_idx * Dv;
+    auto g_ = g_tok + b_idx * Ntok * Hv;
+    auto beta_ = beta + b_idx * Ntok * R * Hv;
+    y += b_idx * Ntok * Hv * Dv + hv_idx * Dv;
+
+    auto dk_idx = thread_position_in_threadgroup.x;
+    auto dv_idx = thread_position_in_grid.y;
+
+    auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+    auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+
+    float state[n_per_t];
+    for (int i = 0; i < n_per_t; ++i) {
+      state[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
+    }
+
+    for (int tok = 0; tok < Ntok; ++tok) {
+      float g_val = static_cast<float>(g_[hv_idx]);
+      for (int i = 0; i < n_per_t; ++i) {
+        state[i] = state[i] * g_val;
+      }
+
+      for (int r = 0; r < R; ++r) {
+        float kv_mem = 0.0f;
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          kv_mem += state[i] * static_cast<float>(k_[s_idx]);
+        }
+        kv_mem = simd_sum(kv_mem);
+
+        float delta =
+            (static_cast<float>(v_[dv_idx]) - kv_mem) *
+            static_cast<float>(beta_[hv_idx]);
+
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          state[i] = state[i] + static_cast<float>(k_[s_idx]) * delta;
+        }
+        k_ += Hk * Dk;
+        v_ += Hv * Dv;
+        beta_ += Hv;
+      }
+
+      float out = 0.0f;
+      for (int i = 0; i < n_per_t; ++i) {
+        auto s_idx = n_per_t * dk_idx + i;
+        out += state[i] * static_cast<float>(q_[s_idx]);
+      }
+      out = simd_sum(out);
+      if (thread_index_in_simdgroup == 0) {
+        y[dv_idx] = static_cast<InT>(out);
+      }
+
+      q_ += Hk * Dk;
+      g_ += Hv;
+      y += Hv * Dv;
+    }
+
+    for (int i = 0; i < n_per_t; ++i) {
+      o_state[n_per_t * dk_idx + i] = static_cast<StT>(state[i]);
+    }
+"""
+
+/// Cached kernel handle. MLX JIT-caches the compiled pipeline per
+/// (name, template args, dtypes), so a single handle serves all calls.
+private let gdpHouseholderKernel: MLXFast.MLXFastKernel? = {
+    #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        return MLXFast.metalKernel(
+            name: "nemochonk_gdp_householder",
+            inputNames: ["q_tok", "k", "v", "g_tok", "beta", "state_in", "Ntok"],
+            outputNames: ["y", "state_out"],
+            source: gdpHouseholderKernelSource,
+            ensureRowContiguous: true
+        )
+    #else
+        return nil
+    #endif
+}()
+
 ///
 /// q: [B, T, Hk, Dk]; k: [B, T*R, Hk, Dk]; v: [B, T*R, Hv, Dv];
 /// g: [B, T, Hv]; beta: [B, T*R, Hv]; state: [B, Hv, Dv, Dk].
@@ -386,6 +486,24 @@ private func gdpHouseholderUpdate(
 ) -> (MLXArray, MLXArray) {
     let B = qTok.dim(0), T = qTok.dim(1), Hk = qTok.dim(2), Dk = qTok.dim(3)
     let Hv = v.dim(2), Dv = v.dim(3)
+
+    // Fused Metal kernel: one launch for the entire recurrence. Requires
+    // Dk divisible by the SIMD width (32) since each lane owns Dk/32 elements.
+    if let kernel = gdpHouseholderKernel, Dk >= 32, Dk % 32 == 0 {
+        let stateIn = state ?? MLXArray.zeros([B, Hv, Dv, Dk], dtype: .float32)
+        let results = kernel(
+            [qTok, k, v, gTok, beta, stateIn, MLXArray(Int32(T))],
+            template: [
+                ("InT", qTok.dtype), ("StT", stateIn.dtype),
+                ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv), ("R", R),
+            ],
+            grid: (32, Dv, B * Hv),
+            threadGroup: (32, 4, 1),
+            outputShapes: [[B, T, Hv, Dv], [B, Hv, Dv, Dk]],
+            outputDTypes: [qTok.dtype, stateIn.dtype]
+        )
+        return (results[0], results[1])
+    }
 
     if R == 1 {
         return gatedDeltaOps(qTok, k, v, gTok, beta, state)
