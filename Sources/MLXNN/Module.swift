@@ -814,8 +814,17 @@ open class Module {
                 // - var modules: [TransformerBlock]
                 //      - recurse into
 
-                switch values.first {
-                case .value:
+                // Find the first non-.none value to determine the array's content
+                // kind.  Partial updates (e.g. quantization that only replaces
+                // some array elements) produce .none placeholders for untouched
+                // indices, so values.first alone may be .none.
+                let firstKind = values.first { item in
+                    if case .none = item { return false }
+                    return true
+                }
+
+                switch firstKind {
+                case .some(.value):
                     // update array
                     var newModules = [Module]()
                     for (index, value) in values.enumerated() {
@@ -849,18 +858,26 @@ open class Module {
 
                     try self.updateModule(key: key, newModules)
 
-                case .dictionary:
-                    // recurse
+                case .some(.dictionary):
+                    // recurse, skipping .none placeholders for untouched elements
                     for (i, v) in zip(items, values) {
                         switch (i, v) {
                         case (.value(.module(let m)), .dictionary(let d)):
                             try m.update(modules: NestedDictionary(values: d), verify: verify)
+
+                        case (_, .none):
+                            continue
 
                         default:
                             throw UpdateError.mismatchedContainers(
                                 base: describeType(self), key: key)
                         }
                     }
+
+                case .none:
+                    // All values are .none (or the array is empty) — nothing to update.
+                    break
+
                 default:
                     throw UpdateError.unexpectedStructure(key: key, item: self.description)
                 }
