@@ -182,6 +182,8 @@ enum TokenizerModel {
         "WhisperTokenizer": BPETokenizer.self,
         "XLMRobertaTokenizer": UnigramTokenizer.self,
         "Xlm-RobertaTokenizer": UnigramTokenizer.self,
+        "TekkenTokenizer": TekkenTokenizer.self,
+        "Tekken": TekkenTokenizer.self,
     ]
 
     static func unknownToken(from tokenizerConfig: Config) -> String? {

@@ -118,6 +118,7 @@ public enum LLMTypeRegistry {
         "mamba3": create(Mamba3Configuration.self, Mamba3Model.init),
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2Model.init),
         "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
+        "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
         "apertus": create(ApertusConfiguration.self, ApertusModel.init),
         "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
         "nemotron_labs_diffusion": create(

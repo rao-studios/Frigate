@@ -221,7 +221,7 @@ public final class LanguageModelConfigurationFromHub: Sendable {
         revision: String,
         hubApi: HubApi = .shared
     ) async throws -> Configurations {
-        let filesToDownload = ["config.json", "tokenizer_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.json"]
+        let filesToDownload = ["config.json", "tokenizer_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.json", "tekken.json"]
         let repo = Hub.Repo(id: modelName)
 
         do {
@@ -257,18 +257,37 @@ public final class LanguageModelConfigurationFromHub: Sendable {
                 modelConfig = try hubApi.configuration(fileURL: modelConfigURL)
             }
 
+            // Tokenizer data: prefer tokenizer.json (HF fast format), fall back to
+            // tekken.json (Mistral's Tekken format, used by Mistral 5 / NemoChonk).
             let tokenizerDataURL = modelFolder.appending(path: "tokenizer.json")
-            guard FileManager.default.fileExists(atPath: tokenizerDataURL.path) else {
+            let tekkenDataURL = modelFolder.appending(path: "tekken.json")
+            let isTekken: Bool
+            let tokenizerData: Config
+            if FileManager.default.fileExists(atPath: tokenizerDataURL.path) {
+                isTekken = false
+                tokenizerData = try hubApi.configuration(fileURL: tokenizerDataURL)
+            } else if FileManager.default.fileExists(atPath: tekkenDataURL.path) {
+                isTekken = true
+                tokenizerData = try hubApi.configuration(fileURL: tekkenDataURL)
+            } else {
                 throw Hub.HubClientError.configurationMissing("tokenizer.json")
             }
-
-            let tokenizerData = try hubApi.configuration(fileURL: tokenizerDataURL)
 
             // Load tokenizer config (optional)
             var tokenizerConfig: Config? = nil
             let tokenizerConfigURL = modelFolder.appending(path: "tokenizer_config.json")
             if FileManager.default.fileExists(atPath: tokenizerConfigURL.path) {
                 tokenizerConfig = try hubApi.configuration(fileURL: tokenizerConfigURL)
+            }
+
+            // Tekken models ship no tokenizer_class in tokenizer_config.json; name it
+            // here so TokenizerModel.from resolves the Tekken tokenizer implementation.
+            if isTekken {
+                var configDict = tokenizerConfig?.dictionary() ?? [:]
+                if configDict["tokenizer_class"] == nil {
+                    configDict["tokenizer_class"] = .init("TekkenTokenizer")
+                }
+                tokenizerConfig = Config(configDict)
             }
 
             // Check for chat template and merge if available

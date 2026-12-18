@@ -4,7 +4,7 @@ import Foundation
 import MLXNN
 
 /// File patterns required to resolve a tokenizer without downloading model weights.
-package let tokenizerDownloadPatterns = ["*.json", "*.jinja"]
+package let tokenizerDownloadPatterns = ["*.json", "*.jinja", "tekken.json"]
 package let modelDownloadPatterns = ["*.safetensors"] + tokenizerDownloadPatterns
 
 public enum ModelFactoryError: LocalizedError {
