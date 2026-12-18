@@ -9,7 +9,7 @@ import MLX
 import MLXLMCommon
 
 enum LayerKind {
-    case attention, recurrent
+    case attention, recurrent, attentionPair
 }
 
 /// What the model's `newCache` says each layer keeps, checked once at engine start.
@@ -20,12 +20,31 @@ struct CacheLayout {
         kinds = try layers.map { layer in
             if layer is ArraysCache { return .recurrent }
             if layer is KVCacheSimple { return .attention }
+            // A CacheList of exactly two KVCacheSimple children (e.g. NemoChonk
+            // DSA layers: KV cache + indexer cache) batches as a pair.
+            if let list = layer as? CacheList,
+               list.count == 2,
+               list[0] is KVCacheSimple,
+               list[1] is KVCacheSimple {
+                return .attentionPair
+            }
             throw ParallelError.unsupportedLayer(String(describing: type(of: layer)))
         }
     }
 
-    /// One letter a layer, `a` attention and `r` recurrent: what a kept cache must match to be taken (`SlotFile`).
-    var signature: String { String(kinds.map { $0 == .attention ? "a" : "r" }) }
+    /// One letter a layer, `a` attention, `r` recurrent, `p` attention pair: what a kept cache must match to be taken (`SlotFile`).
+    var signature: String {
+        String(kinds.map { kind in
+            switch kind {
+            case .attention: return "a"
+            case .recurrent: return "r"
+            case .attentionPair: return "p"
+            }
+        })
+    }
+
+    /// Whether any layer keeps attention keys and values (standalone or paired).
+    var hasAttention: Bool { kinds.contains { $0 == .attention || $0 == .attentionPair } }
 }
 
 final class GenerationBatch {
@@ -52,6 +71,12 @@ final class GenerationBatch {
                     return batch
                 case .recurrent:
                     return layer
+                case .attentionPair:
+                    let list = layer as! CacheList
+                    let batch = CacheList(BatchKVCache(), BatchKVCache())
+                    (batch[0] as! BatchKVCache).extend(list[0] as! KVCacheSimple)
+                    (batch[1] as! BatchKVCache).extend(list[1] as! KVCacheSimple)
+                    return batch
                 }
             }
         } else {
@@ -59,6 +84,11 @@ final class GenerationBatch {
                 switch layout.kinds[index] {
                 case .attention: (caches[index] as! BatchKVCache).extend(layer as! KVCacheSimple)
                 case .recurrent: (caches[index] as! ArraysCache).extend(other: layer as! ArraysCache)
+                case .attentionPair:
+                    let list = layer as! CacheList
+                    let batch = caches[index] as! CacheList
+                    (batch[0] as! BatchKVCache).extend(list[0] as! KVCacheSimple)
+                    (batch[1] as! BatchKVCache).extend(list[1] as! KVCacheSimple)
                 }
             }
         }
@@ -77,6 +107,11 @@ final class GenerationBatch {
                 single.state = arrays.state.map { contiguous($0[index ..< (index + 1)]) }
                 single.offset = arrays.offset
                 return single
+            case .attentionPair:
+                let batch = cache as! CacheList
+                let extracted0 = (batch[0] as! BatchKVCache).extract(row: index)
+                let extracted1 = (batch[1] as! BatchKVCache).extract(row: index)
+                return CacheList(extracted0, extracted1)
             }
         }
     }
@@ -95,12 +130,26 @@ final class GenerationBatch {
             switch layout.kinds[index] {
             case .attention: (cache as! BatchKVCache).filter(keep: keep)
             case .recurrent: (cache as! ArraysCache).filter(batchIndices: indices)
+            case .attentionPair:
+                let batch = cache as! CacheList
+                (batch[0] as! BatchKVCache).filter(keep: keep)
+                (batch[1] as! BatchKVCache).filter(keep: keep)
             }
         }
     }
 
-    /// The attention layers' batched buffers.
-    var kvBytes: Int { caches.compactMap { $0 as? BatchKVCache }.reduce(0) { $0 + $1.bytes } }
+    /// The attention layers' batched buffers, including CacheList children.
+    var kvBytes: Int {
+        caches.reduce(0) { total, cache in
+            if let batch = cache as? BatchKVCache { return total + batch.bytes }
+            if let list = cache as? CacheList {
+                return total + (0 ..< list.count).reduce(0) { sub, i in
+                    sub + ((list[i] as? BatchKVCache)?.bytes ?? 0)
+                }
+            }
+            return total
+        }
+    }
 
     /// The recurrent layers' state, every row's.
     var recurrentBytes: Int {
@@ -109,8 +158,17 @@ final class GenerationBatch {
 
     /// The longest row's tokens, and the padding the others carry to line up with it.
     var lengths: (longest: Int, padding: Int) {
-        guard let first = caches.lazy.compactMap({ $0 as? BatchKVCache }).first else { return (0, 0) }
-        return (first.cursor, first.leftPadding.reduce(0, +))
+        // Look at the first BatchKVCache, whether standalone or inside a CacheList.
+        for cache in caches {
+            if let batch = cache as? BatchKVCache {
+                return (batch.cursor, batch.leftPadding.reduce(0, +))
+            }
+            if let list = cache as? CacheList,
+               let batch = list[0] as? BatchKVCache {
+                return (batch.cursor, batch.leftPadding.reduce(0, +))
+            }
+        }
+        return (0, 0)
     }
 
     /// Whether one sampler can serve every row at once.

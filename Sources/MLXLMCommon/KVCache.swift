@@ -2045,6 +2045,9 @@ public class CacheList: BaseKVCache {
 
     private var caches: [KVCache]
 
+    /// The number of child caches.
+    public var count: Int { caches.count }
+
     public init(_ caches: KVCache...) {
         self.caches = caches
         super.init()
@@ -2136,6 +2139,34 @@ public class CacheList: BaseKVCache {
 
     public override func finalize() {
         caches.forEach { $0.finalize() }
+    }
+
+    /// The position of the first child: a composite cache stands where its
+    /// primary (KV) cache stands.
+    public override var offset: Int {
+        get { caches.first?.offset ?? 0 }
+        set {
+            if let base = caches.first as? BaseKVCache {
+                base.offset = newValue
+            }
+        }
+    }
+
+    /// The mask from the first child: a composite cache masks as its primary
+    /// (KV) cache masks, which may be a BatchKVCache in the parallel engine.
+    public override func makeMask(
+        n: Int, windowSize: Int?, returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        guard let first = caches.first else {
+            return super.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+        }
+        return first.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+    }
+
+    /// RoPE offset from the first child, which may be `.batch(...)` when the
+    /// parallel engine batches rows through a BatchKVCache child.
+    public override var ropeOffset: RoPEOffset {
+        caches.first?.ropeOffset ?? .scalar(self.offset)
     }
 
     public override var isTrimmable: Bool {

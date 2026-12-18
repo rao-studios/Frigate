@@ -75,7 +75,7 @@ enum SlotFileCodec {
     /// inside it. Throws when the stretch cannot be cut (`ParallelError.stretchRefused`).
     static func gather(_ cache: CheckpointedCache, tokens: [Int], layout: CacheLayout, stretch: SlotStretch,
                        metadata: [String: String]) throws -> SlotFileImage {
-        let position = layout.kinds.contains(.attention) ? cache.position : tokens.count
+        let position = layout.hasAttention ? cache.position : tokens.count
         let end = stretch.end ?? position, start = stretch.start
         guard start >= 0, start < end, end <= position, end <= tokens.count else {
             throw ParallelError.stretchRefused("the stretch \(start)..<\(end) is not inside the \(min(position, tokens.count)) tokens it holds")
@@ -94,6 +94,10 @@ enum SlotFileCodec {
             case .recurrent:
                 guard let at = state[index], !at.isEmpty else { throw ParallelError.stretchRefused("layer \(index) holds no state") }
                 held = at
+            case .attentionPair:
+                let whole = layer.state
+                guard whole.count == 4 else { throw ParallelError.stretchRefused("layer \(index) holds no key/value pairs") }
+                held = start == 0 && end == position ? whole : whole.map { $0[.ellipsis, start ..< end, 0...] }
             }
             for (n, array) in held.enumerated() { arrays["layers.\(index).\(n)"] = array }
         }
@@ -166,14 +170,23 @@ enum SlotFileCodec {
                 if start > 0 {
                     // It stands on what the slot holds: exactly the tokens before it, with the cache standing there.
                     guard let base, base.tokens.count == start,
-                          !layout.kinds.contains(.attention) || base.cache.position == start else {
+                          !layout.hasAttention || base.cache.position == start else {
                         throw refuse("it begins at token \(start), and the slot holds \(base?.tokens.count ?? 0)")
                     }
                     held = base.tokens
-                    for (index, kind) in layout.kinds.enumerated() where kind == .attention {
-                        let stands = base.cache.layers[index].state
-                        guard stands.count == 2 else { throw refuse("the slot's layer \(index) holds no keys and values") }
-                        pieces[index] = [stands]
+                    for (index, kind) in layout.kinds.enumerated() {
+                        switch kind {
+                        case .attention:
+                            let stands = base.cache.layers[index].state
+                            guard stands.count == 2 else { throw refuse("the slot's layer \(index) holds no keys and values") }
+                            pieces[index] = [stands]
+                        case .attentionPair:
+                            let stands = base.cache.layers[index].state
+                            guard stands.count == 4 else { throw refuse("the slot's layer \(index) holds no key/value pairs") }
+                            pieces[index] = [stands]
+                        case .recurrent:
+                            break
+                        }
                     }
                     marks = base.cache.marks
                     pinned = base.cache.pinned
@@ -195,6 +208,11 @@ enum SlotFileCodec {
                 case .recurrent:
                     guard !own.isEmpty else { throw refuse("layer \(index) holds no state") }
                     state[index] = own
+                case .attentionPair:
+                    guard own.count == 4, own.allSatisfy({ $0.ndim >= 2 && $0.shape[$0.ndim - 2] == end - start }) else {
+                        throw refuse("layer \(index) does not hold the key/value pairs of its \(end - start) tokens")
+                    }
+                    pieces[index, default: []].append(own)
                 }
             }
             // A snapshot that does not cover every recurrent layer would rewind some and not others: it is left out.
@@ -226,10 +244,22 @@ enum SlotFileCodec {
                 let layer = MambaCache()
                 layer.state = state[index] ?? []
                 layers.append(layer)
+            case .attentionPair:
+                let parts = pieces[index] ?? []
+                let kvLayer = KVCacheSimple()
+                let idxLayer = KVCacheSimple()
+                if parts.count == 1 {
+                    kvLayer.state = [parts[0][0], parts[0][1]]
+                    idxLayer.state = [parts[0][2], parts[0][3]]
+                } else {
+                    kvLayer.state = (0 ..< 2).map { n in concatenated(parts.map { $0[n] }, axis: -2) }
+                    idxLayer.state = (0 ..< 2).map { n in concatenated(parts.map { $0[n + 2] }, axis: -2) }
+                }
+                layers.append(CacheList(kvLayer, idxLayer))
             }
         }
         let cache = CheckpointedCache(layers: layers, ring: ring, snapshots: newest.map { [$0] } ?? [], pinned: pinned, marks: marks)
-        if layout.kinds.contains(.attention), cache.position != held.count {
+        if layout.hasAttention, cache.position != held.count {
             throw ParallelError.slotFileRefused("\(first.lastPathComponent): its layers hold \(cache.position) tokens, its header \(held.count)")
         }
         return (cache, held, SlotFile(tokens: held.count, start: begins, bytes: bytes, metadata: metadata))

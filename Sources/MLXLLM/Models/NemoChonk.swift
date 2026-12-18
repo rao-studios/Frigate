@@ -737,7 +737,7 @@ final class LightningIndexer: Module {
 
     /// Returns top-k indices [B, 1, T, topk], or nil when the cache is shorter
     /// than topk (dense attention is used instead).
-    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: KVCacheSimple?) -> MLXArray? {
+    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: (any KVCache)?) -> MLXArray? {
         let B = x.dim(0), T = x.dim(1)
 
         var k = kNorm(wk(x)).reshaped(B, 1, T, headDim)
@@ -800,8 +800,10 @@ final class DSAAttention: Module {
         cache: CacheList?
     ) -> MLXArray {
         let B = x.dim(0), T = x.dim(1)
-        let kvCache = cache?[0] as? KVCacheSimple
-        let idxCache = cache?[1] as? KVCacheSimple
+        // Cast to `any KVCache` (not KVCacheSimple) so BatchKVCache children
+        // work when the parallel engine batches this layer across rows.
+        let kvCache = cache?[0] as? any KVCache
+        let idxCache = cache?[1] as? any KVCache
 
         let q = qProj(x).reshaped(B, T, numHeads, headDim).transposed(0, 2, 1, 3)
         var k = kProj(x).reshaped(B, T, numKVHeads, headDim).transposed(0, 2, 1, 3)
@@ -1155,7 +1157,14 @@ public final class NemoChonkModelInner: Module {
         let B = h.dim(0), T = h.dim(1), D = h.dim(2)
 
         let faCache = faIdx.flatMap { cache?[$0] }
-        let faMask = createAttentionMask(h: h, cache: faCache)
+        // DSA layers wrap their KV cache in a CacheList; the attention mask
+        // comes from the first child (the KV cache), which may be a
+        // BatchKVCache when the parallel engine batches rows together.
+        let faMaskCache: (any KVCache)? = {
+            if let list = faCache as? CacheList { return list[0] }
+            return faCache
+        }()
+        let faMask = createAttentionMask(h: h, cache: faMaskCache)
         let ssmMask = ssmIdx.flatMap { idx in
             createSSMMask(h: h, cache: cache?[idx] as? MambaCache)
         }
@@ -1190,15 +1199,11 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    /// DSA layers use `CacheList` (KV + indexer caches), which the parallel
-    /// batching engine cannot merge across rows. Opt out so Craft falls back
-    /// to single-session inference.
     public var capabilities: LMModelCapabilities {
         var caps: LMModelCapabilities = []
         if self is any BlockDiffusionLanguageModel {
             caps.insert(.blockDiffusion)
         }
-        caps.insert(.noParallelBatching)
         return caps
     }
 
@@ -1235,7 +1240,8 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     /// Create per-layer caches: MambaCache for GDP layers, CacheList of two
-    /// KVCacheSimple (KV + indexer) for DSA layers.
+    /// KVCacheSimple (KV + indexer) for DSA layers. The parallel engine
+    /// wraps DSA children in BatchKVCache for multi-row batching.
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {
         args.blocks.map { block in
             if NemoChonkConfiguration.isLinear(block) {
