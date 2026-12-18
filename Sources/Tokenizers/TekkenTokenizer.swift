@@ -31,6 +31,12 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
     private let pattern: NSRegularExpression
     private let numSpecialTokens: Int
 
+    /// Special token strings sorted longest-first for greedy pre-regex matching.
+    /// The Tekken regex splits on words/punctuation/whitespace with no special-token
+    /// alternative, so `[INST]` would otherwise be split into `[` + `INST` + `]`
+    /// before the vocab lookup ever sees it. Special tokens must be extracted first.
+    private let specialTokenStrings: [String]
+
     /// Raw token bytes → token ID. Used for greedy byte-level matching.
     private let bytesToId: [Data: Int]
     /// Token ID → display string. Null-token_str entries get a synthetic
@@ -89,6 +95,7 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
         var stringToId = [String: Int](minimumCapacity: vocabArray.count + specialArray.count)
 
         // Special tokens occupy IDs [0, numSpecialTokens).
+        var specialStrings: [String] = []
         for entry in specialArray {
             guard let rank = entry["rank"].integer(),
                   let tokenStr = entry["token_str"].string()
@@ -98,6 +105,7 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
             bytesToId[bytes] = id
             idToString[id] = tokenStr
             stringToId[tokenStr] = id
+            specialStrings.append(tokenStr)
         }
 
         // Regular vocab entries occupy IDs [numSpecialTokens, ...).
@@ -128,7 +136,13 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
             stringToId[token] = id
             idToString[id] = token
             bytesToId[Data(token.utf8)] = id
+            if !specialStrings.contains(token) {
+                specialStrings.append(token)
+            }
         }
+
+        // Longest-first so greedy matching prefers `[AVAILABLE_TOOLS]` over `[`.
+        self.specialTokenStrings = specialStrings.sorted { $0.count > $1.count }
 
         self.bytesToId = bytesToId
         self.idToString = idToString
@@ -155,9 +169,50 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
         idToString[id]
     }
 
-    /// Tokenizes text by splitting on the Tekken regex pattern, then greedy
-    /// longest-match against the vocab by raw UTF-8 bytes within each segment.
+    /// Tokenizes text by first extracting special tokens (longest-match at each
+    /// position), then splitting the remaining spans on the Tekken regex pattern
+    /// and greedy longest-match against the vocab by raw UTF-8 bytes.
+    ///
+    /// Special tokens must be extracted before the regex runs: the pattern splits
+    /// on words/punctuation/whitespace with no special-token alternative, so
+    /// `[INST]` would otherwise be shredded into `[` + `INST` + `]` subwords.
     public func tokenize(text: String) -> [String] {
+        var tokens: [String] = []
+        var spanStart = text.startIndex
+        var pos = text.startIndex
+
+        while pos < text.endIndex {
+            // Try to match a special token at the current position (longest first).
+            var matchedSpecial: String?
+            for special in specialTokenStrings {
+                if text[pos...].hasPrefix(special) {
+                    matchedSpecial = special
+                    break
+                }
+            }
+
+            if let special = matchedSpecial {
+                // Flush the preceding non-special span through the regex path.
+                if spanStart < pos {
+                    tokenizeRegexSpan(String(text[spanStart..<pos]), into: &tokens)
+                }
+                tokens.append(special)
+                pos = text.index(pos, offsetBy: special.count)
+                spanStart = pos
+            } else {
+                pos = text.index(after: pos)
+            }
+        }
+
+        if spanStart < text.endIndex {
+            tokenizeRegexSpan(String(text[spanStart...]), into: &tokens)
+        }
+        return tokens
+    }
+
+    /// Applies the Tekken regex pattern to a span known to contain no special
+    /// tokens, then greedy-matches each segment against the vocab.
+    private func tokenizeRegexSpan(_ text: String, into tokens: inout [String]) {
         let range = NSRange(text.startIndex..., in: text)
         var segments: [String] = []
         var lastEnd = text.startIndex
@@ -173,17 +228,14 @@ public final class TekkenTokenizer: PreTrainedTokenizerModel, @unchecked Sendabl
             segments.append(String(text[lastEnd...]))
         }
 
-        var tokens: [String] = []
         for segment in segments {
-            // Fast path: the whole segment is a single token (common for
-            // special tokens and short words).
+            // Fast path: the whole segment is a single token.
             if let id = stringToId[segment], let key = idToString[id] {
                 tokens.append(key)
                 continue
             }
             tokenizeSegment(segment, into: &tokens)
         }
-        return tokens
     }
 
     /// Greedy longest-match tokenization of one regex segment by raw bytes.
