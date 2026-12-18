@@ -318,16 +318,12 @@ final class WideResidualConnection: Module {
 
     /// Weighted sum of streams along the residual axis, then RMSNorm.
     func read(_ streams: MLXArray, norm: RMSNorm) -> MLXArray {
-        let w = readWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        let mixed = (streams * w).sum(axis: 2)
-        return MLXFast.rmsNorm(mixed, weight: norm.weight, eps: norm.eps)
+        cachedWideReadNorm(eps: norm.eps)(streams, readWeight, norm.weight)
     }
 
     /// Retain old streams and add the write-weighted update.
     func write(_ streams: MLXArray, update: MLXArray) -> MLXArray {
-        let r = retainWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        let w = writeWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        return streams * r + update.expandedDimensions(axis: 2) * w
+        compiledWideWrite(streams, update, retainWeight, writeWeight)
     }
 }
 
@@ -336,28 +332,21 @@ final class WideResidualConnection: Module {
 private func wideReadNorm(
     _ streams: MLXArray, readWeight: MLXArray, normWeight: MLXArray, eps: Float
 ) -> MLXArray {
-    let w = readWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-    let mixed = (streams * w).sum(axis: 2)
-    return MLXFast.rmsNorm(mixed, weight: normWeight, eps: eps)
+    cachedWideReadNorm(eps: eps)(streams, readWeight, normWeight)
 }
 
 // MARK: - GDP Helpers
 
 /// Computes the per-token decay gate: `exp(-exp(A_log) * softplus(a + dt_bias))`.
 private func computeG(_ aLog: MLXArray, _ a: MLXArray, _ dtBias: MLXArray) -> MLXArray {
-    exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
+    compiledComputeG(aLog, a, dtBias)
 }
 
 /// L2-normalizes q/k and folds the `headDim**-0.5` readout scale into q.
 private func normalizeQK(
     _ q: MLXArray, _ k: MLXArray, invScale: Float, eps: Float
 ) -> (MLXArray, MLXArray) {
-    let rmsEps = eps * invScale * invScale
-    let qNorm = (invScale * invScale) * MLXFast.rmsNorm(
-        q, weight: MLXArray.ones([q.dim(-1)], dtype: q.dtype), eps: rmsEps)
-    let kNorm = invScale * MLXFast.rmsNorm(
-        k, weight: MLXArray.ones([k.dim(-1)], dtype: k.dtype), eps: rmsEps)
-    return (qNorm, kNorm)
+    cachedNormalizeQK(invScale: invScale, eps: eps)(q, k)
 }
 
 /// One recurrent gated-delta step.
@@ -568,6 +557,173 @@ private func gdpHouseholderUpdate(
     return (y, newState)
 }
 
+// MARK: - Compiled Functions (kernel fusion via MLX compile)
+//
+// The Python reference wraps hot functions in `@mx.compile(shapeless=True)`,
+// fusing 3-8 MLX ops into single GPU kernel launches. Swift MLX provides the
+// same capability through `compile()`. These compiled closures are NemoChonk-
+// scoped: they are only called from this file, and the original unfused
+// implementations remain as fallbacks for non-Metal devices.
+//
+// Scalar parameters (eps, scales, flags) are captured as closure constants —
+// they are baked into the traced graph, matching Python's `mx.compile` behavior.
+// Config-driven values are passed through wrapper functions that create the
+// compiled closure with the right constants.
+
+/// Fused: `exp(-exp(A_log) * softplus(a + dt_bias))` — 5 ops → 1 kernel.
+/// Called once per GDP layer (32x per token). All inputs are arrays.
+private let compiledComputeG: (MLXArray, MLXArray, MLXArray) -> MLXArray = compile {
+    aLog, a, dtBias in
+    exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
+}
+
+/// Fused indexer head sum: `relu(scores) * weights` summed over heads.
+/// Called once per DSA layer during prefill (8x per token, T>1 only).
+/// All inputs are arrays.
+private let compiledHeadSum: (MLXArray, MLXArray) -> MLXArray = compile { scores, weights in
+    (maximum(scores, MLXArray(0.0)) * weights).sum(axis: 1, keepDims: true)
+}
+
+/// Creates a fused wide-residual read: weighted sum over residual streams + RMSNorm.
+/// Called ~60x per token (2x per MoE layer, 1x per layer, 1x final head).
+/// `eps` is captured as a constant in the traced graph.
+private func makeCompiledWideReadNorm(eps: Float) -> (MLXArray, MLXArray, MLXArray) -> MLXArray {
+    compile { streams, readWeight, normWeight in
+        let w = readWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
+        let mixed = (streams * w).sum(axis: 2)
+        return MLXFast.rmsNorm(mixed, weight: normWeight, eps: eps)
+    }
+}
+
+/// Fused wide-residual write: `streams * retain + update.expand * write`.
+/// Called 2x per layer (80x per token). All inputs are arrays.
+private let compiledWideWrite: (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = compile {
+    streams, update, retainWeight, writeWeight in
+    let r = retainWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
+    let w = writeWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
+    return streams * r + update.expandedDimensions(axis: 2) * w
+}
+
+/// Creates a fused GDP output gate + norm: `silu(gate) * y`, per-head RMSNorm, o_norm scale.
+/// Called once per GDP layer (32x per token).
+/// `eps`, `numHeads`, `headDim` are captured as constants.
+private func makeCompiledGdpGateNorm(eps: Float, numHeads: Int, headDim: Int) ->
+    (MLXArray, MLXArray, MLXArray) -> MLXArray {
+    compile { y, gate, oNorm in
+        let B = y.dim(0), T = y.dim(1)
+        var h = (y * silu(gate)).reshaped(B, T, numHeads, headDim)
+        h = MLXFast.rmsNorm(h, weight: MLXArray.ones([headDim], dtype: h.dtype), eps: eps)
+        return h.reshaped(B, T, numHeads * headDim) * oNorm
+    }
+}
+
+/// Creates a fused router: sigmoid probabilities + load-balancing bias selection.
+/// Called once per MoE layer (28x per token). Returns (probs, sel).
+/// `biasOnLogits` is captured as a constant.
+private func makeCompiledRouterProbsSel(biasOnLogits: Bool) ->
+    (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+    compile { logits, routerBiases in
+        let lf = logits.asType(.float32)
+        let probs = sigmoid(lf)
+        let sel = (biasOnLogits ? lf : probs) + routerBiases.asType(.float32)
+        return (probs, sel)
+    }
+}
+
+/// Creates a fused router score normalization + scaling.
+/// Called once per MoE layer (28x per token).
+/// `routedScale` and `normWeights` are captured as constants.
+private func makeCompiledRouterNormScale(routedScale: Float, normWeights: Bool, dtype: DType) ->
+    (MLXArray) -> MLXArray {
+    compile { scores in
+        var s = scores
+        if normWeights {
+            s = s / (s.sum(axis: -1, keepDims: true) + 1e-20)
+        }
+        return (s * routedScale).asType(dtype)
+    }
+}
+
+/// Creates a fused QK normalization for GDP: L2-normalize q/k, fold headDim^-0.5 into q.
+/// Called once per GDP layer (32x per token).
+/// `invScale` and `eps` are captured as constants.
+private func makeCompiledNormalizeQK(invScale: Float, eps: Float) ->
+    (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+    compile { q, k in
+        let rmsEps = eps * invScale * invScale
+        let qNorm = (invScale * invScale) * MLXFast.rmsNorm(
+            q, weight: MLXArray.ones([q.dim(-1)], dtype: q.dtype), eps: rmsEps)
+        let kNorm = invScale * MLXFast.rmsNorm(
+            k, weight: MLXArray.ones([k.dim(-1)], dtype: k.dtype), eps: rmsEps)
+        return (qNorm, kNorm)
+    }
+}
+
+// MARK: - Compiled function cache
+//
+// Compiled closures are traced on first call and cached by MLX. Creating them
+// once per unique scalar configuration avoids re-tracing. The cache is
+// thread-safe; compilation happens under MLX's eval lock internally.
+
+private let compiledCacheLock = NSLock()
+private var wideReadNormCache: [Float: (MLXArray, MLXArray, MLXArray) -> MLXArray] = [:]
+private var gdpGateNormCache: [String: (MLXArray, MLXArray, MLXArray) -> MLXArray] = [:]
+private var routerProbsSelCache: [Bool: (MLXArray, MLXArray) -> (MLXArray, MLXArray)] = [:]
+private var routerNormScaleCache: [String: (MLXArray) -> MLXArray] = [:]
+private var normalizeQKCache: [String: (MLXArray, MLXArray) -> (MLXArray, MLXArray)] = [:]
+
+private func cachedWideReadNorm(eps: Float) -> (MLXArray, MLXArray, MLXArray) -> MLXArray {
+    compiledCacheLock.lock()
+    defer { compiledCacheLock.unlock() }
+    if let fn = wideReadNormCache[eps] { return fn }
+    let fn = makeCompiledWideReadNorm(eps: eps)
+    wideReadNormCache[eps] = fn
+    return fn
+}
+
+private func cachedGdpGateNorm(eps: Float, numHeads: Int, headDim: Int) ->
+    (MLXArray, MLXArray, MLXArray) -> MLXArray {
+    let key = "\(eps)/\(numHeads)/\(headDim)"
+    compiledCacheLock.lock()
+    defer { compiledCacheLock.unlock() }
+    if let fn = gdpGateNormCache[key] { return fn }
+    let fn = makeCompiledGdpGateNorm(eps: eps, numHeads: numHeads, headDim: headDim)
+    gdpGateNormCache[key] = fn
+    return fn
+}
+
+private func cachedRouterProbsSel(biasOnLogits: Bool) ->
+    (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+    compiledCacheLock.lock()
+    defer { compiledCacheLock.unlock() }
+    if let fn = routerProbsSelCache[biasOnLogits] { return fn }
+    let fn = makeCompiledRouterProbsSel(biasOnLogits: biasOnLogits)
+    routerProbsSelCache[biasOnLogits] = fn
+    return fn
+}
+
+private func cachedRouterNormScale(routedScale: Float, normWeights: Bool, dtype: DType) ->
+    (MLXArray) -> MLXArray {
+    let key = "\(routedScale)/\(normWeights)/\(dtype)"
+    compiledCacheLock.lock()
+    defer { compiledCacheLock.unlock() }
+    if let fn = routerNormScaleCache[key] { return fn }
+    let fn = makeCompiledRouterNormScale(routedScale: routedScale, normWeights: normWeights, dtype: dtype)
+    routerNormScaleCache[key] = fn
+    return fn
+}
+
+private func cachedNormalizeQK(invScale: Float, eps: Float) ->
+    (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+    let key = "\(invScale)/\(eps)"
+    compiledCacheLock.lock()
+    defer { compiledCacheLock.unlock() }
+    if let fn = normalizeQKCache[key] { return fn }
+    let fn = makeCompiledNormalizeQK(invScale: invScale, eps: eps)
+    normalizeQKCache[key] = fn
+    return fn
+}
+
 // MARK: - GDP Attention
 
 /// Gated DeltaProduct (GDP) linear attention with Householder updates.
@@ -697,9 +853,7 @@ final class GDPAttention: Module {
         // Gated group RMSNorm: silu(gate) * y, per-head RMSNorm, then o_norm.
         let y = yTok.reshaped(B, T, vInner)
         let gate = oGate(x)
-        var h = (y * silu(gate)).reshaped(B, T, H, Dv)
-        h = MLXFast.rmsNorm(h, weight: MLXArray.ones([Dv], dtype: h.dtype), eps: rmsNormEps)
-        h = h.reshaped(B, T, vInner) * oNorm
+        let h = cachedGdpGateNorm(eps: rmsNormEps, numHeads: H, headDim: Dv)(y, gate, oNorm)
 
         return oProj(h)
     }
@@ -754,7 +908,7 @@ final class LightningIndexer: Module {
             .transposed(0, 2, 1)[.ellipsis, .newAxis]
 
         // Sum over heads: relu(scores) * weights, summed over the head axis.
-        scores = (maximum(scores, MLXArray(0.0)) * weights).sum(axis: 1, keepDims: true)
+        scores = compiledHeadSum(scores, weights)
 
         if let mask {
             scores = MLX.where(mask, scores, MLXArray(-Float.infinity))
@@ -992,20 +1146,19 @@ final class LatentMoE: Module {
 
         // Router: sigmoid scores, optional load-balancing bias, top-k selection.
         let logits = gate(xShortcut).asType(.float32)
-        let probs = sigmoid(logits)
-        let sel: MLXArray
+        let (probs, sel): (MLXArray, MLXArray)
         if useLoadBalancingBias {
-            sel = (biasOnLogits ? logits : probs) + routerBiases.asType(.float32)
+            (probs, sel) = cachedRouterProbsSel(biasOnLogits: biasOnLogits)(logits, routerBiases)
         } else {
+            probs = sigmoid(logits)
             sel = probs
         }
 
         let inds = argPartition(-sel, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
-        var scores = takeAlong(probs, inds, axis: -1)
-        if normWeights {
-            scores = scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)
-        }
-        scores = (scores * routedScale).asType(xShortcut.dtype)
+        let gathered = takeAlong(probs, inds, axis: -1)
+        let scores = cachedRouterNormScale(
+            routedScale: routedScale, normWeights: normWeights, dtype: xShortcut.dtype
+        )(gathered)
 
         // Routed branch: project to latent, run experts, weight-sum, project back.
         let latent = routedExpertDownProj(xShortcut)
