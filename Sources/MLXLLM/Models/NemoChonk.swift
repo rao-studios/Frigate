@@ -1032,6 +1032,18 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
+    /// DSA layers use `CacheList` (KV + indexer caches), which the parallel
+    /// batching engine cannot merge across rows. Opt out so Craft falls back
+    /// to single-session inference.
+    public var capabilities: LMModelCapabilities {
+        var caps: LMModelCapabilities = []
+        if self is any BlockDiffusionLanguageModel {
+            caps.insert(.blockDiffusion)
+        }
+        caps.insert(.noParallelBatching)
+        return caps
+    }
+
     public init(_ args: NemoChonkConfiguration) {
         self.args = args
         self.vocabularySize = args.vocabSize

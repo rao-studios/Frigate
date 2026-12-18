@@ -384,6 +384,10 @@ public struct LMModelCapabilities: OptionSet, Sendable {
     }
 
     public static let blockDiffusion = Self(rawValue: 1 << 0)
+    /// The model's cache layout uses composite caches (e.g. `CacheList`) that the
+    /// parallel batching engine cannot merge across rows. Models with this flag
+    /// fall back to single-session inference.
+    public static let noParallelBatching = Self(rawValue: 1 << 1)
 }
 
 /// Interface for all Language Models (e.g. LLM, VLM).
