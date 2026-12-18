@@ -287,7 +287,7 @@ final class WideResidualConnection: Module {
     func write(_ streams: MLXArray, update: MLXArray) -> MLXArray {
         let r = retainWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
         let w = writeWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        return streams * r + update[.ellipsis, .newAxis, .ellipsis] * w
+        return streams * r + update.expandedDimensions(axis: 2) * w
     }
 }
 
@@ -329,10 +329,10 @@ private func gatedDeltaStep(
     _ g: MLXArray, _ beta: MLXArray, _ state: MLXArray
 ) -> (MLXArray, MLXArray) {
     var state = state * g[.ellipsis, .newAxis, .newAxis]
-    let kvMem = (state * k[.ellipsis, .newAxis, .ellipsis]).sum(axis: -1)
+    let kvMem = (state * k.expandedDimensions(axis: 2)).sum(axis: -1)
     let delta = (v - kvMem) * beta[.ellipsis, .newAxis]
-    state = state + k[.ellipsis, .newAxis, .ellipsis] * delta[.ellipsis, .newAxis]
-    let y = (state * q[.ellipsis, .newAxis, .ellipsis]).sum(axis: -1)
+    state = state + k.expandedDimensions(axis: 2) * delta[.ellipsis, .newAxis]
+    let y = (state * q.expandedDimensions(axis: 2)).sum(axis: -1)
     return (y.asType(q.dtype), state)
 }
 
@@ -395,10 +395,10 @@ private func gdpHouseholderUpdate(
     // each real g, so the recurrence runs at T*R resolution and the real
     // output lands on the last substep of each token.
     let qZeros = MLXArray.zeros([B, T, R - 1, Hk, Dk], dtype: qTok.dtype)
-    let qExp = concatenated([qZeros, qTok[.ellipsis, .newAxis, .ellipsis, .ellipsis]], axis: 2)
+    let qExp = concatenated([qZeros, qTok.expandedDimensions(axis: 2)], axis: 2)
         .reshaped(B, T * R, Hk, Dk)
     let gOnes = MLXArray.ones([B, T, R - 1, Hv], dtype: gTok.dtype)
-    let gExp = concatenated([gTok[.ellipsis, .newAxis, .ellipsis], gOnes], axis: 2)
+    let gExp = concatenated([gTok.expandedDimensions(axis: 2), gOnes], axis: 2)
         .reshaped(B, T * R, Hv)
 
     let (yExp, newState) = gatedDeltaOps(qExp, k, v, gExp, beta, state)
@@ -670,8 +670,8 @@ final class DSAAttention: Module {
         } else if T == 1 {
             // Decode: gather the selected keys/values.
             let idx = topkIndices![0..., 0..., 0, 0...]
-            let kSel = takeAlong(k, idx[.ellipsis, .newAxis, .ellipsis], axis: 2)
-            let vSel = takeAlong(v, idx[.ellipsis, .newAxis, .ellipsis], axis: 2)
+            let kSel = takeAlong(k, idx[.ellipsis, .newAxis], axis: 2)
+            let vSel = takeAlong(v, idx[.ellipsis, .newAxis], axis: 2)
             out = MLXFast.scaledDotProductAttention(
                 queries: q, keys: kSel, values: vSel, scale: scale, mask: .none)
         } else {
@@ -1003,7 +1003,7 @@ public final class NemoChonkModelInner: Module {
         }
 
         // Broadcast the embedding to all residual streams.
-        let hExpanded = h[.ellipsis, .newAxis, .ellipsis]
+        let hExpanded = h.expandedDimensions(axis: 2)
         var streams = broadcast(hExpanded, to: [B, T, numResiduals, D])
 
         for (i, layer) in layers.enumerated() {
