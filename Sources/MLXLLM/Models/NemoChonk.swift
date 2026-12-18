@@ -250,8 +250,48 @@ public struct NemoChonkConfiguration: Codable, Sendable {
 
 // MARK: - Activation
 
+/// Fused clamped squared ReLU Metal kernel: `relu(limit * tanh(x / limit))^2` in one launch.
+/// Ported from PaulWCZ/nemochonk_mlx (`_CLAMPED_RELU2_SRC`). Replaces 4 separate MLX ops
+/// (multiply, tanh, maximum, multiply) with a single elementwise kernel dispatch.
+private let clampedRelu2KernelSource = """
+    uint elem = thread_position_in_grid.x;
+    if (elem >= n_elems) return;
+    float x = float(inp[elem]);
+    float s = float(scale);
+    float c = s * metal::precise::tanh(x / s);
+    T ct = T(c);
+    float r = metal::max(0.0f, float(ct));
+    out[elem] = T(r * r);
+"""
+
+private let clampedRelu2Kernel: MLXFast.MLXFastKernel? = {
+    #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        return MLXFast.metalKernel(
+            name: "nemochonk_clamped_relu2",
+            inputNames: ["inp", "n_elems", "scale"],
+            outputNames: ["out"],
+            source: clampedRelu2KernelSource,
+            ensureRowContiguous: true
+        )
+    #else
+        return nil
+    #endif
+}()
+
 /// Clamped squared ReLU: `relu(limit * tanh(x / limit))^2`.
+/// Uses the fused Metal kernel when available, falling back to separate MLX ops.
 private func clampedSquaredRelu(_ x: MLXArray, limit: Float) -> MLXArray {
+    if limit > 0, x.size > 0, let kernel = clampedRelu2Kernel {
+        let results = kernel(
+            [x, MLXArray(Int32(x.size)), MLXArray(limit)],
+            template: [("T", x.dtype)],
+            grid: (x.size, 1, 1),
+            threadGroup: (min(256, max(1, x.size)), 1, 1),
+            outputShapes: [x.shape],
+            outputDTypes: [x.dtype]
+        )
+        return results[0]
+    }
     var x = x
     if limit > 0 {
         x = limit * tanh(x * (1.0 / limit))
