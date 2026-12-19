@@ -1497,7 +1497,12 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
         return checkpoint
     }
 
-    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputsEmbeds: MLXArray? = nil) -> MLXArray {
+    /// Protocol-required entry point. Delegates to the inputsEmbeds variant.
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        callAsFunction(inputs, cache: cache, inputsEmbeds: nil)
+    }
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputsEmbeds: MLXArray?) -> MLXArray {
         let out = model(inputs, cache: cache, inputsEmbeds: inputsEmbeds)
         if let lmHead {
             var logits = lmHead(out)
