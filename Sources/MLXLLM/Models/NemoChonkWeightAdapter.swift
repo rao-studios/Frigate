@@ -81,10 +81,10 @@ public struct NemoChonkWeightAdapter: Sendable {
                 continue
             }
 
-            // Non-fused key: strip prefix and rename.
+            // Non-fused key: strip prefix, rename, and transform values.
             let stripped = stripPrefix(key)
             let renamed = renameKey(stripped)
-            result[renamed] = value
+            result[renamed] = transformValue(stripped, value)
         }
 
         return result
@@ -213,6 +213,37 @@ public struct NemoChonkWeightAdapter: Sendable {
         }
 
         return nil
+    }
+
+    // MARK: - Value transformations
+
+    /// Apply activation functions to wide-residual logit parameters.
+    ///
+    /// Foreign checkpoints (mistral_large5) store wide-residual mixing
+    /// parameters as raw logits; the reference layout stores activated
+    /// weights. Verified against both checkpoints:
+    ///
+    /// - `read_logit` → `read_weight`: `sigmoid(x)`
+    /// - `retention_logit` → `retain_weight`: `1 - maxForget + maxForget * sigmoid(x)`
+    /// - `write_logit` → `write_weight`: `2 * sigmoid(x)`
+    ///
+    /// All other values pass through unchanged.
+    private func transformValue(_ key: String, _ value: MLXArray) -> MLXArray {
+        let maxForget = args.maxForget
+
+        if key.contains("read_logit") {
+            // read_weight = sigmoid(read_logit)
+            return MLX.sigmoid(value)
+        }
+        if key.contains("retention_logit") {
+            // retain_weight = 1 - maxForget + maxForget * sigmoid(retention_logit)
+            return 1 - maxForget + maxForget * MLX.sigmoid(value)
+        }
+        if key.contains("write_logit") {
+            // write_weight = 2 * sigmoid(write_logit)
+            return 2 * MLX.sigmoid(value)
+        }
+        return value
     }
 
     // MARK: - Key renaming
