@@ -1473,7 +1473,8 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
     /// Apply the weight remapping adapter before sanitize when the checkpoint
     /// arrives in a foreign layout (detected by `language_model.` prefixes or
     /// fused projection names like `wqkv_gate`). Reference-layout checkpoints
-    /// pass through unchanged.
+    /// pass through unchanged. Quantized weights stay quantized — only fused
+    /// projections are split, by slicing packed tensors along the row axis.
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = checkpoint
 
@@ -1486,6 +1487,9 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
         if hasForeignPrefix || hasFusedProjections, let configData = configurationData {
             let adapter = try NemoChonkWeightAdapter(configData: configData, args: args)
             checkpoint.weights = adapter.remap(checkpoint.weights)
+            if let perLayer = checkpoint.perLayerQuantization {
+                checkpoint.perLayerQuantization = adapter.remapPerLayerQuantization(perLayer)
+            }
         }
 
         checkpoint.weights = try sanitize(
