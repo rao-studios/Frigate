@@ -92,12 +92,49 @@ public struct NemoChonkConfiguration: Codable, Sendable {
         case dim, hiddenDim = "hidden_dim", nLayers = "n_layers"
         case nHeads = "n_heads", nKvHeads = "n_kv_heads"
         case normEps = "norm_eps", tiedEmbeddings = "tied_embeddings"
+        // mistral_large5 wrapper: the language model config nests under text_config.
+        case textConfig = "text_config"
+        // mistral_large5 flat schema keys (used when nested gdp/dsa/moe are absent).
+        case activationTanhClampScale = "activation_tanh_clamp_scale"
+        case numResidualStreams = "num_residual_streams"
+        case wideResidualMaxForget = "wide_residual_max_forget"
+        case linearNumKeyHeads = "linear_num_key_heads"
+        case linearNumValueHeads = "linear_num_value_heads"
+        case linearKeyHeadDim = "linear_key_head_dim"
+        case linearValueHeadDim = "linear_value_head_dim"
+        case linearConvKernelDim = "linear_conv_kernel_dim"
+        case linearNumHouseholder = "linear_num_householder"
+        case linearDecayLowerBound = "linear_decay_lower_bound"
+        case nRoutedExperts = "n_routed_experts"
+        case numExpertsPerTok = "num_experts_per_tok"
+        case moeIntermediateSize = "moe_intermediate_size"
+        case moeLatentSize = "moe_latent_size"
+        case nSharedExperts = "n_shared_experts"
+        case routedScalingFactor = "routed_scaling_factor"
+        case useLoadBalancingBias = "use_load_balancing_bias"
+        case routerBiasSpace = "router_bias_space"
+        case scoringFunc = "scoring_func"
+        case normTopkProb = "norm_topk_prob"
+        case indexTopk = "index_topk"
+        case indexNHeads = "index_n_heads"
+        case indexHeadDim = "index_head_dim"
+        case indexerNormEps = "indexer_norm_eps"
+        case vHeadDim = "v_head_dim"
     }
 
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let top = try decoder.container(keyedBy: CodingKeys.self)
+        // mistral_large5 wraps the language model config in `text_config`; rao-studios
+        // NanoChonk puts everything at the top level. Decode from whichever holds the fields.
+        let c: KeyedDecodingContainer<CodingKeys>
+        if let textConfig = try? top.nestedContainer(keyedBy: CodingKeys.self, forKey: .textConfig) {
+            c = textConfig
+            modelType = try top.decodeIfPresent(String.self, forKey: .modelType) ?? "mistral_large5"
+        } else {
+            c = top
+            modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "nemochonk"
+        }
 
-        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "nemochonk"
         vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 262144
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 3072
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 12288
@@ -110,7 +147,9 @@ public struct NemoChonkConfiguration: Codable, Sendable {
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         hybridLayerPattern = try c.decodeIfPresent(String.self, forKey: .hybridLayerPattern)
             ?? "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
-        squaredReluTanhClampScale = try c.decodeIfPresent(Float.self, forKey: .squaredReluTanhClampScale) ?? 16.0
+        // Flat schema names the clamp scale differently.
+        squaredReluTanhClampScale = try c.decodeIfPresent(Float.self, forKey: .squaredReluTanhClampScale)
+            ?? c.decodeIfPresent(Float.self, forKey: .activationTanhClampScale) ?? 16.0
         unembLogitsInFp32 = try c.decodeIfPresent(Bool.self, forKey: .unembLogitsInFp32) ?? true
 
         // params.json aliases.
@@ -132,7 +171,7 @@ public struct NemoChonkConfiguration: Codable, Sendable {
 
         blocks = Self.parseBlocks(hybridLayerPattern)
 
-        // Resolve nested configuration blocks.
+        // Resolve nested configuration blocks (rao-studios schema).
         if let gdpDict = try? c.nestedContainer(keyedBy: GDPCodingKeys.self, forKey: .gdp) {
             gdpNQkHeads = try gdpDict.decodeIfPresent(Int.self, forKey: .nQkHeads) ?? 24
             gdpNVHeads = try gdpDict.decodeIfPresent(Int.self, forKey: .nVHeads) ?? 24
@@ -143,6 +182,15 @@ public struct NemoChonkConfiguration: Codable, Sendable {
             if let decayDict = try? gdpDict.nestedContainer(keyedBy: DecayCodingKeys.self, forKey: .decay) {
                 gdpDecayLowerBound = try decayDict.decodeIfPresent(Float.self, forKey: .lowerBound)
             }
+        } else {
+            // Flat schema (mistral_large5): GDP fields are top-level `linear_*` keys.
+            gdpNQkHeads = try c.decodeIfPresent(Int.self, forKey: .linearNumKeyHeads) ?? 24
+            gdpNVHeads = try c.decodeIfPresent(Int.self, forKey: .linearNumValueHeads) ?? 24
+            gdpQkHeadDim = try c.decodeIfPresent(Int.self, forKey: .linearKeyHeadDim) ?? 128
+            gdpVHeadDim = try c.decodeIfPresent(Int.self, forKey: .linearValueHeadDim) ?? 64
+            gdpConvKernelSize = try c.decodeIfPresent(Int.self, forKey: .linearConvKernelDim) ?? 4
+            gdpNumHouseholder = try c.decodeIfPresent(Int.self, forKey: .linearNumHouseholder) ?? 3
+            gdpDecayLowerBound = try c.decodeIfPresent(Float.self, forKey: .linearDecayLowerBound)
         }
 
         if let dsaDict = try? c.nestedContainer(keyedBy: DSACodingKeys.self, forKey: .dsa) {
@@ -150,6 +198,12 @@ public struct NemoChonkConfiguration: Codable, Sendable {
             dsaNHeads = try dsaDict.decodeIfPresent(Int.self, forKey: .nHeads) ?? 4
             dsaHeadDim = try dsaDict.decodeIfPresent(Int.self, forKey: .headDim) ?? 128
             dsaNormEps = try dsaDict.decodeIfPresent(Float.self, forKey: .normEps) ?? 1e-6
+        } else {
+            // Flat schema: DSA indexer fields are top-level `index_*` keys.
+            dsaTopk = try c.decodeIfPresent(Int.self, forKey: .indexTopk) ?? 2048
+            dsaNHeads = try c.decodeIfPresent(Int.self, forKey: .indexNHeads) ?? 4
+            dsaHeadDim = try c.decodeIfPresent(Int.self, forKey: .indexHeadDim) ?? 128
+            dsaNormEps = try c.decodeIfPresent(Float.self, forKey: .indexerNormEps) ?? 1e-6
         }
 
         if let moeDict = try? c.nestedContainer(keyedBy: MoECodingKeys.self, forKey: .moe) {
@@ -162,6 +216,19 @@ public struct NemoChonkConfiguration: Codable, Sendable {
             moeRenormStrategy = try moeDict.decodeIfPresent(String.self, forKey: .renormStrategy) ?? "NORMALIZED_SIGMOID"
             moeRouterBiasSpace = try moeDict.decodeIfPresent(String.self, forKey: .routerBiasSpace) ?? "score"
             moeUseLoadBalancingBias = try moeDict.decodeIfPresent(Bool.self, forKey: .useLoadBalancingBias) ?? true
+        } else {
+            // Flat schema: MoE fields are top-level keys.
+            moeNumExperts = try c.decodeIfPresent(Int.self, forKey: .nRoutedExperts) ?? 512
+            moeNumExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok) ?? 10
+            moeRoutedScale = try c.decodeIfPresent(Float.self, forKey: .routedScalingFactor) ?? 3.16
+            moeExpertHiddenDim = try c.decodeIfPresent(Int.self, forKey: .moeIntermediateSize) ?? 4096
+            moeExpertLatentDim = try c.decodeIfPresent(Int.self, forKey: .moeLatentSize) ?? 768
+            moeNumSharedExperts = try c.decodeIfPresent(Int.self, forKey: .nSharedExperts) ?? 1
+            // norm_topk_prob: true maps to NORMALIZED_SIGMOID renorm strategy.
+            let normTopk = try c.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? true
+            moeRenormStrategy = normTopk ? "NORMALIZED_SIGMOID" : "SIGMOID"
+            moeRouterBiasSpace = try c.decodeIfPresent(String.self, forKey: .routerBiasSpace) ?? "score"
+            moeUseLoadBalancingBias = try c.decodeIfPresent(Bool.self, forKey: .useLoadBalancingBias) ?? true
         }
 
         if let residualDict = try? c.nestedContainer(keyedBy: ResidualCodingKeys.self, forKey: .residual),
@@ -170,6 +237,10 @@ public struct NemoChonkConfiguration: Codable, Sendable {
             if let retentionDict = try? wrDict.nestedContainer(keyedBy: RetentionCodingKeys.self, forKey: .retention) {
                 maxForget = try retentionDict.decodeIfPresent(Float.self, forKey: .maxForget) ?? 0.1
             }
+        } else {
+            // Flat schema: wide-residual fields are top-level keys.
+            numResiduals = try c.decodeIfPresent(Int.self, forKey: .numResidualStreams) ?? 3
+            maxForget = try c.decodeIfPresent(Float.self, forKey: .wideResidualMaxForget) ?? 0.1
         }
     }
 
@@ -1349,6 +1420,10 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public let model: NemoChonkModelInner
     fileprivate let args: NemoChonkConfiguration
+    /// Raw config.json data, retained for the weight remapping adapter.
+    /// Foreign-layout checkpoints (e.g. mistral_large5) carry per-tensor
+    /// quantization overrides that the adapter needs to dequantize correctly.
+    fileprivate let configurationData: Data?
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -1362,6 +1437,7 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public init(_ args: NemoChonkConfiguration) {
         self.args = args
+        self.configurationData = nil
         self.vocabularySize = args.vocabSize
         self.kvHeads = args.blocks.map { block in
             NemoChonkConfiguration.isLinear(block) ? args.gdpNVHeads : args.numKeyValueHeads
@@ -1373,6 +1449,48 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
         }
 
         super.init()
+    }
+
+    /// Designated init that also retains the raw config.json data for the
+    /// weight remapping adapter. Used by the factory for model types whose
+    /// checkpoints may arrive in a foreign tensor layout.
+    public init(_ args: NemoChonkConfiguration, configurationData: Data) {
+        self.args = args
+        self.configurationData = configurationData
+        self.vocabularySize = args.vocabSize
+        self.kvHeads = args.blocks.map { block in
+            NemoChonkConfiguration.isLinear(block) ? args.gdpNVHeads : args.numKeyValueHeads
+        }
+        self.model = NemoChonkModelInner(args)
+
+        if !args.tieWordEmbeddings {
+            self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabSize, bias: false)
+        }
+
+        super.init()
+    }
+
+    /// Apply the weight remapping adapter before sanitize when the checkpoint
+    /// arrives in a foreign layout (detected by `language_model.` prefixes or
+    /// fused projection names like `wqkv_gate`). Reference-layout checkpoints
+    /// pass through unchanged.
+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+        var checkpoint = checkpoint
+
+        // Detect foreign layout: presence of `language_model.` prefix on any key.
+        let hasForeignPrefix = checkpoint.weights.keys.contains { $0.hasPrefix("language_model.") }
+        let hasFusedProjections = checkpoint.weights.keys.contains {
+            $0.contains("wqkv_gate") || $0.contains("w_decay_beta") || $0.contains("qkv_proj")
+        }
+
+        if hasForeignPrefix || hasFusedProjections, let configData = configurationData {
+            let adapter = try NemoChonkWeightAdapter(configData: configData, args: args)
+            checkpoint.weights = adapter.remap(checkpoint.weights)
+        }
+
+        checkpoint.weights = try sanitize(
+            weights: checkpoint.weights, metadata: checkpoint.metadata)
+        return checkpoint
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

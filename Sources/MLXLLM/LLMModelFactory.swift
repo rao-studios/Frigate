@@ -30,6 +30,17 @@ private struct ArchitectureConfiguration: Decodable {
     }
 }
 
+/// Creates a NemoChonkModel that retains the raw config.json data for the
+/// weight remapping adapter. Foreign-layout checkpoints (mistral_large5)
+/// carry per-tensor quantization overrides the adapter needs.
+private func createNemoChonkModel(configuration data: Data) throws -> NemoChonkModel {
+    let configuration = try JSONDecoder.json5().decode(NemoChonkConfiguration.self, from: data)
+    if let validating = configuration as? ModelConfigurationValidating {
+        try validating.validateModelConfiguration()
+    }
+    return NemoChonkModel(configuration, configurationData: data)
+}
+
 private func createQwen3CompatibleModel(configuration data: Data) throws -> any LanguageModel {
     let architecture = try JSONDecoder.json5().decode(ArchitectureConfiguration.self, from: data)
     let configuration = try JSONDecoder.json5().decode(Qwen3Configuration.self, from: data)
@@ -119,6 +130,7 @@ public enum LLMTypeRegistry {
         "inkling2_loop": create(Inkling2Configuration.self, Inkling2Model.init),
         "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
         "nemochonk": create(NemoChonkConfiguration.self, NemoChonkModel.init),
+        "mistral_large5": createNemoChonkModel,
         "apertus": create(ApertusConfiguration.self, ApertusModel.init),
         "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
         "nemotron_labs_diffusion": create(
