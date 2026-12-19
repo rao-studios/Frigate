@@ -389,16 +389,12 @@ final class WideResidualConnection: Module {
 
     /// Weighted sum of streams along the residual axis, then RMSNorm.
     func read(_ streams: MLXArray, norm: RMSNorm) -> MLXArray {
-        let w = readWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        let mixed = (streams * w).sum(axis: 2)
-        return MLXFast.rmsNorm(mixed, weight: norm.weight, eps: norm.eps)
+        cachedWideReadNorm(eps: norm.eps)(streams, readWeight, norm.weight)
     }
 
     /// Retain old streams and add the write-weighted update.
     func write(_ streams: MLXArray, update: MLXArray) -> MLXArray {
-        let r = retainWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        let w = writeWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-        return streams * r + update.expandedDimensions(axis: 2) * w
+        compiledWideWrite(streams, update, retainWeight, writeWeight)
     }
 }
 
@@ -407,28 +403,21 @@ final class WideResidualConnection: Module {
 private func wideReadNorm(
     _ streams: MLXArray, readWeight: MLXArray, normWeight: MLXArray, eps: Float
 ) -> MLXArray {
-    let w = readWeight.asType(streams.dtype)[.newAxis, .newAxis, .ellipsis, .newAxis]
-    let mixed = (streams * w).sum(axis: 2)
-    return MLXFast.rmsNorm(mixed, weight: normWeight, eps: eps)
+    cachedWideReadNorm(eps: eps)(streams, readWeight, normWeight)
 }
 
 // MARK: - GDP Helpers
 
 /// Computes the per-token decay gate: `exp(-exp(A_log) * softplus(a + dt_bias))`.
 private func computeG(_ aLog: MLXArray, _ a: MLXArray, _ dtBias: MLXArray) -> MLXArray {
-    exp(-exp(aLog.asType(.float32)) * softplus(a + dtBias))
+    compiledComputeG(aLog, a, dtBias)
 }
 
 /// L2-normalizes q/k and folds the `headDim**-0.5` readout scale into q.
 private func normalizeQK(
     _ q: MLXArray, _ k: MLXArray, invScale: Float, eps: Float
 ) -> (MLXArray, MLXArray) {
-    let rmsEps = eps * invScale * invScale
-    let qNorm = (invScale * invScale) * MLXFast.rmsNorm(
-        q, weight: MLXArray.ones([q.dim(-1)], dtype: q.dtype), eps: rmsEps)
-    let kNorm = invScale * MLXFast.rmsNorm(
-        k, weight: MLXArray.ones([k.dim(-1)], dtype: k.dtype), eps: rmsEps)
-    return (qNorm, kNorm)
+    cachedNormalizeQK(invScale: invScale, eps: eps)(q, k)
 }
 
 /// One recurrent gated-delta step.
@@ -935,9 +924,7 @@ final class GDPAttention: Module {
         // Gated group RMSNorm: silu(gate) * y, per-head RMSNorm, then o_norm.
         let y = yTok.reshaped(B, T, vInner)
         let gate = oGate(x)
-        var h = (y * silu(gate)).reshaped(B, T, H, Dv)
-        h = MLXFast.rmsNorm(h, weight: MLXArray.ones([Dv], dtype: h.dtype), eps: rmsNormEps)
-        h = h.reshaped(B, T, vInner) * oNorm
+        let h = cachedGdpGateNorm(eps: rmsNormEps, numHeads: H, headDim: Dv)(y, gate, oNorm)
 
         return oProj(h)
     }
@@ -992,7 +979,7 @@ final class LightningIndexer: Module {
             .transposed(0, 2, 1)[.ellipsis, .newAxis]
 
         // Sum over heads: relu(scores) * weights, summed over the head axis.
-        scores = (maximum(scores, MLXArray(0.0)) * weights).sum(axis: 1, keepDims: true)
+        scores = compiledHeadSum(scores, weights)
 
         if let mask {
             scores = MLX.where(mask, scores, MLXArray(-Float.infinity))
@@ -1230,20 +1217,19 @@ final class LatentMoE: Module {
 
         // Router: sigmoid scores, optional load-balancing bias, top-k selection.
         let logits = gate(xShortcut).asType(.float32)
-        let probs = sigmoid(logits)
-        let sel: MLXArray
+        let (probs, sel): (MLXArray, MLXArray)
         if useLoadBalancingBias {
-            sel = (biasOnLogits ? logits : probs) + routerBiases.asType(.float32)
+            (probs, sel) = cachedRouterProbsSel(biasOnLogits: biasOnLogits)(logits, routerBiases)
         } else {
+            probs = sigmoid(logits)
             sel = probs
         }
 
         let inds = argPartition(-sel, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
-        var scores = takeAlong(probs, inds, axis: -1)
-        if normWeights {
-            scores = scores / (scores.sum(axis: -1, keepDims: true) + 1e-20)
-        }
-        scores = (scores * routedScale).asType(xShortcut.dtype)
+        let gathered = takeAlong(probs, inds, axis: -1)
+        let scores = cachedRouterNormScale(
+            routedScale: routedScale, normWeights: normWeights, dtype: xShortcut.dtype
+        )(gathered)
 
         // Routed branch: project to latent, run experts, weight-sum, project back.
         let latent = routedExpertDownProj(xShortcut)
