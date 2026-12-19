@@ -406,7 +406,18 @@ public class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider {
             let adapter = try NemoChonkWeightAdapter(configData: configData, args: textConfig)
             textWeights = adapter.remap(textWeights)
             if let perLayer = checkpoint.perLayerQuantization {
-                checkpoint.perLayerQuantization = adapter.remapPerLayerQuantization(perLayer)
+                let remapped = adapter.remapPerLayerQuantization(perLayer)
+                // The VLM wraps the text model under `language_model.`, so
+                // perLayerQuantization keys need the same prefix as the
+                // weight keys for quantize(model:) to resolve them.
+                var prefixed: [String: BaseConfiguration.QuantizationOption] = [:]
+                for (key, option) in remapped.perLayerQuantization {
+                    prefixed["language_model." + key] = option
+                }
+                checkpoint.perLayerQuantization = BaseConfiguration.PerLayerQuantization(
+                    quantization: remapped.quantization,
+                    perLayerQuantization: prefixed
+                )
             }
         }
 
