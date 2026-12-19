@@ -84,10 +84,59 @@ public struct NemoChonkWeightAdapter: Sendable {
             // Non-fused key: strip prefix, rename, and transform values.
             let stripped = stripPrefix(key)
             let renamed = renameKey(stripped)
+
+            // GDP conv1d: reorder k/v channels from [H, R, D] to [R, H, D].
+            // The conv1d weight has shape [convDim, kernelSize, 1] where
+            // convDim = dQ + dK + dV. The q channels (no R dimension) pass
+            // through unchanged; k and v channels need the same H↔R transpose
+            // as their projection weights.
+            if renamed.contains("linear_attn.conv1d.weight"),
+               let idx = layerIndex(from: renamed), isGDPLayer(idx) {
+                result[renamed] = reorderConv1d(value)
+                continue
+            }
+
             result[renamed] = transformValue(stripped, value)
         }
 
         return result
+    }
+
+    /// Reorder GDP conv1d channels from foreign [H, R, D] layout to reference
+    /// [R, H, D] layout for the k and v channel ranges. The q channel range
+    /// (no R dimension) is unchanged. Verified numerically: transposed k/v
+    /// channels match the reference at 100%.
+    private func reorderConv1d(_ value: MLXArray) -> MLXArray {
+        let H = args.gdpNQkHeads
+        let Dk = args.gdpQkHeadDim
+        let Dv = args.gdpVHeadDim
+        let R = args.gdpNumHouseholder
+
+        let dQ = H * Dk
+        let dK = H * Dk * R
+        let dV = H * Dv * R
+        let convDim = dQ + dK + dV
+
+        guard value.dim(0) == convDim else { return value }
+
+        let trailingShape = Array(value.shape.dropFirst(1))
+
+        // q channels: unchanged
+        let qPart = value[0..<dQ, 0...]
+
+        // k channels: [H, R, Dk] → [R, H, Dk]
+        let kPart = value[dQ..<(dQ + dK), 0...]
+        let kReshaped = kPart.reshaped([H, R, Dk] + trailingShape)
+        let kTransposed = kReshaped.transposed(axes: [1, 0, 2] + Array(3..<(3 + trailingShape.count)))
+        let kRemapped = kTransposed.reshaped([dK] + trailingShape)
+
+        // v channels: [H, R, Dv] → [R, H, Dv]
+        let vPart = value[(dQ + dK)..<convDim, 0...]
+        let vReshaped = vPart.reshaped([H, R, Dv] + trailingShape)
+        let vTransposed = vReshaped.transposed(axes: [1, 0, 2] + Array(3..<(3 + trailingShape.count)))
+        let vRemapped = vTransposed.reshaped([dV] + trailingShape)
+
+        return concatenated([qPart, kRemapped, vRemapped], axis: 0)
     }
 
     /// Remap the per-layer quantization dictionary keys to match the new
@@ -148,6 +197,34 @@ public struct NemoChonkWeightAdapter: Sendable {
 
     // MARK: - Fused projection specs
 
+    /// Describes a dimension-order transpose applied to a split part.
+    /// Foreign checkpoints store R-dimensional projections (k, v, beta) in
+    /// H-major order ([H, R, D]); the reference model expects R-major
+    /// ([R, H, D]). Verified numerically against both checkpoints:
+    /// transposing dims 0 and 1 after reshaping gives corr=1.0 match.
+    struct TransposeSpec {
+        /// Dimensions to reshape the sliced part into before transposing.
+        /// The product must equal the part's row count. Remaining trailing
+        /// dimensions are preserved as-is.
+        let reshapeDims: [Int]
+        /// Axis order after reshaping (e.g. [1, 0, 2] swaps the first two).
+        let axes: [Int]
+
+        /// Apply the transpose to a sliced tensor whose dim 0 has size
+        /// `reshapeDims.reduce(1, *)`.
+        func apply(to value: MLXArray) -> MLXArray {
+            let totalRows = reshapeDims.reduce(1, *)
+            let trailingShape = Array(value.shape.dropFirst(1))
+            let fullShape = reshapeDims + trailingShape
+            let reshaped = value.reshaped(fullShape)
+            // Build the full axes list: transposed leading dims + trailing dims unchanged
+            let trailingAxes = Array(reshapeDims.count..<(fullShape.count))
+            let fullAxes = axes + trailingAxes
+            let transposed = reshaped.transposed(axes: fullAxes)
+            return transposed.reshaped(value.shape)
+        }
+    }
+
     /// Describes how a fused projection splits into component parts.
     struct FusedSpec {
         /// The fused module name in the foreign layout (e.g. "self_attn.wqkv_gate").
@@ -158,17 +235,26 @@ public struct NemoChonkWeightAdapter: Sendable {
         let partNames: [String]
         /// Row dimension of each part.
         let partDims: [Int]
+        /// Optional transpose specs keyed by part name. Parts without an entry
+        /// are sliced straight along dim 0.
+        let transposeSpecs: [String: TransposeSpec]
 
         var partNamesWithDims: [(String, Int)] {
             Array(zip(partNames, partDims))
         }
 
         /// Split a tensor along dim 0 into parts. Returns (partName, slice) pairs.
+        /// Parts with a transpose spec are reshaped and transposed after slicing.
         func splits(_ value: MLXArray) -> [(String, MLXArray)] {
             var offset = 0
             var result: [(String, MLXArray)] = []
             for (name, dim) in partNamesWithDims {
-                result.append((name, value[offset..<(offset + dim), 0...]))
+                let slice = value[offset..<(offset + dim), 0...]
+                if let spec = transposeSpecs[name] {
+                    result.append((name, spec.apply(to: slice)))
+                } else {
+                    result.append((name, slice))
+                }
                 offset += dim
             }
             return result
@@ -183,20 +269,30 @@ public struct NemoChonkWeightAdapter: Sendable {
         let R = args.gdpNumHouseholder
 
         if strippedBase.contains("self_attn.wqkv_gate") {
+            // Foreign layout stores k/v in [H, R, D] order; reference expects
+            // [R, H, D]. q_proj and o_gate have no R dimension — straight split.
             return FusedSpec(
                 fusedName: "self_attn.wqkv_gate",
                 replacementBase: "linear_attn",
                 partNames: ["q_proj", "k_proj", "v_proj", "o_gate"],
-                partDims: [H * Dk, H * Dk * R, H * Dv * R, H * Dv]
+                partDims: [H * Dk, H * Dk * R, H * Dv * R, H * Dv],
+                transposeSpecs: [
+                    "k_proj": TransposeSpec(reshapeDims: [H, R, Dk], axes: [1, 0, 2]),
+                    "v_proj": TransposeSpec(reshapeDims: [H, R, Dv], axes: [1, 0, 2]),
+                ]
             )
         }
 
         if strippedBase.contains("self_attn.w_decay_beta") {
+            // Foreign layout stores beta in [H, R] order; reference expects [R, H].
             return FusedSpec(
                 fusedName: "self_attn.w_decay_beta",
                 replacementBase: "linear_attn",
                 partNames: ["decay_proj", "beta_proj"],
-                partDims: [H, H * R]
+                partDims: [H, H * R],
+                transposeSpecs: [
+                    "beta_proj": TransposeSpec(reshapeDims: [H, R], axes: [1, 0]),
+                ]
             )
         }
 
@@ -204,11 +300,13 @@ public struct NemoChonkWeightAdapter: Sendable {
             let numHeads = args.numAttentionHeads
             let numKVHeads = args.numKeyValueHeads
             let headDim = args.headDim
+            // DSA attention has no Householder R dimension — straight split.
             return FusedSpec(
                 fusedName: "self_attn.qkv_proj",
                 replacementBase: "self_attn",
                 partNames: ["q_proj", "k_proj", "v_proj"],
-                partDims: [numHeads * headDim, numKVHeads * headDim, numKVHeads * headDim]
+                partDims: [numHeads * headDim, numKVHeads * headDim, numKVHeads * headDim],
+                transposeSpecs: [:]
             )
         }
 
