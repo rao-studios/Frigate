@@ -34,10 +34,10 @@ import MLXNN
 /// (`wqkv_gate`, `qkv_proj`, `w_decay_beta`) are detected, the corresponding
 /// transforms are applied. Checkpoints already in the reference layout pass
 /// through unchanged.
-struct NemoChonkWeightAdapter: Sendable {
+public struct NemoChonkWeightAdapter: Sendable {
     let args: NemoChonkConfiguration
 
-    init(configData: Data, args: NemoChonkConfiguration) throws {
+    public init(configData: Data, args: NemoChonkConfiguration) throws {
         self.args = args
     }
 
@@ -46,7 +46,7 @@ struct NemoChonkWeightAdapter: Sendable {
     /// Remap raw checkpoint weights to the reference layout. Quantized
     /// triplets (`.weight` + `.scales` + `.biases`) pass through unchanged
     /// except for fused projections, which are split along dim 0.
-    func remap(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+    public func remap(_ weights: [String: MLXArray]) -> [String: MLXArray] {
         // Pass 1: identify fused projection base keys that need splitting.
         // A fused base has a `.weight` key matching a fused pattern.
         var fusedBases: [String: FusedSpec] = [:]
@@ -95,7 +95,7 @@ struct NemoChonkWeightAdapter: Sendable {
     /// key names (e.g. `language_model.model.layers.0.self_attn.o_proj`);
     /// after remapping, the model's paths are different (e.g.
     /// `model.layers.0.linear_attn.o_proj`).
-    func remapPerLayerQuantization(
+    public func remapPerLayerQuantization(
         _ perLayer: BaseConfiguration.PerLayerQuantization
     ) -> BaseConfiguration.PerLayerQuantization {
         var remapped: [String: BaseConfiguration.QuantizationOption] = [:]

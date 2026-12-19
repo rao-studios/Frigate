@@ -1344,7 +1344,7 @@ public final class NemoChonkModelInner: Module {
     let vocabularySize: Int
     let numResiduals: Int
 
-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
 
     let layers: [NemoChonkDecoderLayer]
 
@@ -1376,8 +1376,8 @@ public final class NemoChonkModelInner: Module {
         super.init()
     }
 
-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let h = embedTokens(inputs)
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputsEmbeds: MLXArray? = nil) -> MLXArray {
+        let h = inputsEmbeds ?? embedTokens(inputs)
         let B = h.dim(0), T = h.dim(1), D = h.dim(2)
 
         let faCache = faIdx.flatMap { cache?[$0] }
@@ -1419,11 +1419,11 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
     public let kvHeads: [Int]
 
     public let model: NemoChonkModelInner
-    fileprivate let args: NemoChonkConfiguration
+    public let args: NemoChonkConfiguration
     /// Raw config.json data, retained for the weight remapping adapter.
     /// Foreign-layout checkpoints (e.g. mistral_large5) carry per-tensor
     /// quantization overrides that the adapter needs to dequantize correctly.
-    fileprivate let configurationData: Data?
+    public let configurationData: Data?
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
@@ -1497,8 +1497,8 @@ public final class NemoChonkModel: Module, LLMModel, KVCacheDimensionProvider {
         return checkpoint
     }
 
-    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let out = model(inputs, cache: cache)
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?, inputsEmbeds: MLXArray? = nil) -> MLXArray {
+        let out = model(inputs, cache: cache, inputsEmbeds: inputsEmbeds)
         if let lmHead {
             var logits = lmHead(out)
             if args.unembLogitsInFp32 {

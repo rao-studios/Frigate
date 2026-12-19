@@ -63,6 +63,14 @@ private func create<C: Decodable, M>(
     }
 }
 
+/// Creates a NemoChonkVLM that retains the raw config.json data for the
+/// weight remapping adapter. Foreign-layout checkpoints (mistral_large5)
+/// carry per-tensor quantization overrides the adapter needs.
+private func createNemoChonkVLM(configuration data: Data) throws -> NemoChonkVLM {
+    let configuration = try JSONDecoder.json5().decode(NemoChonkVLMConfiguration.self, from: data)
+    return NemoChonkVLM(configuration, configurationData: data)
+}
+
 private func create<C: Decodable, P>(
     _ configurationType: C.Type,
     _ processorInit:
@@ -107,6 +115,7 @@ public enum VLMTypeRegistry {
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
+        "mistral_large5": createNemoChonkVLM,
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
