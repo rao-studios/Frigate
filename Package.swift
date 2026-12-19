@@ -749,7 +749,7 @@ let package = Package(
         .target(
             name: "MLXVLM",
             dependencies: [
-                "MLXLMCommon", "MLX", "MLXNN", "MLXOptimizers",
+                "MLXLMCommon", "MLXLLM", "MLX", "MLXNN", "MLXOptimizers",
             ],
             exclude: vlmExcludes,
             swiftSettings: [.swiftLanguageMode(.v5)]
