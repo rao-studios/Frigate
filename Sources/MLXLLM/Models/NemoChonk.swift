@@ -352,17 +352,18 @@ private let clampedRelu2Kernel: MLXFast.MLXFastKernel? = {
 /// Clamped squared ReLU: `relu(limit * tanh(x / limit))^2`.
 /// Uses the fused Metal kernel when available, falling back to separate MLX ops.
 private func clampedSquaredRelu(_ x: MLXArray, limit: Float) -> MLXArray {
-    if limit > 0, x.size > 0, let kernel = clampedRelu2Kernel {
-        let results = kernel(
-            [x, MLXArray(Int32(x.size)), MLXArray(limit)],
-            template: [("T", x.dtype)],
-            grid: (x.size, 1, 1),
-            threadGroup: (min(256, max(1, x.size)), 1, 1),
-            outputShapes: [x.shape],
-            outputDTypes: [x.dtype]
-        )
-        return results[0]
-    }
+    // DIAGNOSTIC: Metal kernel disabled to isolate garbage output cause.
+    // if limit > 0, x.size > 0, let kernel = clampedRelu2Kernel {
+    //     let results = kernel(
+    //         [x, MLXArray(Int32(x.size)), MLXArray(limit)],
+    //         template: [("T", x.dtype)],
+    //         grid: (x.size, 1, 1),
+    //         threadGroup: (min(256, max(1, x.size)), 1, 1),
+    //         outputShapes: [x.shape],
+    //         outputDTypes: [x.dtype]
+    //     )
+    //     return results[0]
+    // }
     var x = x
     if limit > 0 {
         x = limit * tanh(x * (1.0 / limit))
@@ -598,23 +599,22 @@ private func gdpHouseholderUpdate(
     let B = qTok.dim(0), T = qTok.dim(1), Hk = qTok.dim(2), Dk = qTok.dim(3)
     let Hv = v.dim(2), Dv = v.dim(3)
 
-    // Fused Metal kernel: one launch for the entire recurrence. Requires
-    // Dk divisible by the SIMD width (32) since each lane owns Dk/32 elements.
-    if let kernel = gdpHouseholderKernel, Dk >= 32, Dk % 32 == 0 {
-        let stateIn = state ?? MLXArray.zeros([B, Hv, Dv, Dk], dtype: .float32)
-        let results = kernel(
-            [qTok, k, v, gTok, beta, stateIn, MLXArray(Int32(T))],
-            template: [
-                ("InT", qTok.dtype), ("StT", stateIn.dtype),
-                ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv), ("R", R),
-            ],
-            grid: (32, Dv, B * Hv),
-            threadGroup: (32, 4, 1),
-            outputShapes: [[B, T, Hv, Dv], [B, Hv, Dv, Dk]],
-            outputDTypes: [qTok.dtype, stateIn.dtype]
-        )
-        return (results[0], results[1])
-    }
+    // DIAGNOSTIC: Metal kernel disabled to isolate garbage output cause.
+    // if let kernel = gdpHouseholderKernel, Dk >= 32, Dk % 32 == 0 {
+    //     let stateIn = state ?? MLXArray.zeros([B, Hv, Dv, Dk], dtype: .float32)
+    //     let results = kernel(
+    //         [qTok, k, v, gTok, beta, stateIn, MLXArray(Int32(T))],
+    //         template: [
+    //             ("InT", qTok.dtype), ("StT", stateIn.dtype),
+    //             ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv), ("R", R),
+    //         ],
+    //         grid: (32, Dv, B * Hv),
+    //         threadGroup: (32, 4, 1),
+    //         outputShapes: [[B, T, Hv, Dv], [B, Hv, Dv, Dk]],
+    //         outputDTypes: [qTok.dtype, stateIn.dtype]
+    //     )
+    //     return (results[0], results[1])
+    // }
 
     if R == 1 {
         return gatedDeltaOps(qTok, k, v, gTok, beta, state)
